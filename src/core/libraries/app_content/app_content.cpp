@@ -1,10 +1,11 @@
-// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2027 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <ranges>
 #include <span>
 #include <string>
@@ -45,6 +46,10 @@ static s32 sdk_ver = 0;
 static s32 addcont_count = 0;
 static std::string title_id;
 static bool is_initialized = false;
+static std::mutex sshared_mutex;
+static bool sshared_mounted = false;
+static std::filesystem::path sshared_dir;
+static u64 sshared_quota_bytes = 0;
 // Folders searched for additional content: the game's own title ID plus the title IDs of any
 // services linked through SERVICE_ID_ADDCONT_ADD_1..7 in the game's param.sfo.
 static std::vector<std::filesystem::path> addon_paths;
@@ -573,23 +578,174 @@ int PS4_SYSV_ABI sceAppContentRequestPatchInstall() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceAppContentSmallSharedDataFormat() {
-    LOG_ERROR(Lib_AppContent, "(STUBBED) called");
+static constexpr std::string_view SsdMountPoint = "/sshared0";
+
+static s32 ValidateMountedSmallSharedData(const OrbisAppContentMountPoint* mountPoint) {
+    if (!sshared_mounted) {
+        return ORBIS_APP_CONTENT_ERROR_NOT_MOUNTED;
+    }
+    const std::string_view mp{mountPoint->data,
+                              strnlen(mountPoint->data, sizeof(mountPoint->data))};
+    if (mp != SsdMountPoint) {
+        return ORBIS_APP_CONTENT_ERROR_NOT_MOUNTED;
+    }
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceAppContentSmallSharedDataGetAvailableSpaceKb() {
-    LOG_ERROR(Lib_AppContent, "(STUBBED) called");
+int PS4_SYSV_ABI sceAppContentSmallSharedDataFormat(const OrbisAppContentMountPoint* mountPoint) {
+    if (!is_initialized) {
+        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
+    }
+    if (mountPoint == nullptr) {
+        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+    }
+    std::scoped_lock lk{sshared_mutex};
+    if (const s32 ret = ValidateMountedSmallSharedData(mountPoint); ret != ORBIS_OK) {
+        return ret;
+    }
+
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(sshared_dir, ec)) {
+        std::filesystem::remove_all(entry.path(), ec);
+    }
+    LOG_INFO(Lib_AppContent, "mountPoint = {}", SsdMountPoint);
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceAppContentSmallSharedDataMount() {
-    LOG_ERROR(Lib_AppContent, "(STUBBED) called");
+int PS4_SYSV_ABI sceAppContentSmallSharedDataGetAvailableSpaceKb(
+    const OrbisAppContentMountPoint* mountPoint, u64* availableSpaceKb) {
+    if (!is_initialized) {
+        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
+    }
+    if (mountPoint == nullptr || availableSpaceKb == nullptr) {
+        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+    }
+    std::scoped_lock lk{sshared_mutex};
+    if (const s32 ret = ValidateMountedSmallSharedData(mountPoint); ret != ORBIS_OK) {
+        return ret;
+    }
+
+    std::error_code ec;
+    const auto space_info = std::filesystem::space(sshared_dir, ec);
+    if (ec) {
+        return ORBIS_APP_CONTENT_ERROR_NOT_MOUNTED;
+    }
+    u64 available_bytes = space_info.available;
+    if (sshared_quota_bytes != 0) {
+        u64 used_bytes = 0;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(sshared_dir, ec)) {
+            if (entry.is_regular_file(ec)) {
+                used_bytes += entry.file_size(ec);
+            }
+        }
+        const u64 quota_remaining =
+            sshared_quota_bytes > used_bytes ? sshared_quota_bytes - used_bytes : 0;
+        available_bytes = std::min(available_bytes, quota_remaining);
+    }
+    *availableSpaceKb = available_bytes >> 10;
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceAppContentSmallSharedDataUnmount() {
-    LOG_ERROR(Lib_AppContent, "(STUBBED) called");
+int PS4_SYSV_ABI sceAppContentSmallSharedDataMount(u32 option, const char* id, u64 size_mb,
+                                                   OrbisAppContentMountPoint* mountPoint) {
+    if (!is_initialized) {
+        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
+    }
+    if (id == nullptr || mountPoint == nullptr || option > 1) {
+        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+    }
+
+    const size_t id_len = strnlen(id, 32);
+    if (id_len == 0 || id_len >= 32 || std::strncmp(id, "sce_", 4) == 0) {
+        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+    }
+    for (size_t i = 0; i < id_len; ++i) {
+        const auto ch = static_cast<unsigned char>(id[i]);
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))) {
+            return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+        }
+    }
+    if (option == 1 && (size_mb < 32 || size_mb > 128 || (size_mb % 32) != 0)) {
+        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+    }
+
+    auto* param_sfo = Common::Singleton<PSF>::Instance();
+    const auto sshared_id = param_sfo->GetString("SMALL_SHARED_DATA_ID");
+    if (!sshared_id.has_value() || sshared_id->size() != 9) {
+        return ORBIS_APP_CONTENT_ERROR_SMALL_SHARED_DATA_ID;
+    }
+
+    std::scoped_lock lk{sshared_mutex};
+    if (sshared_mounted) {
+        return ORBIS_APP_CONTENT_ERROR_BUSY;
+    }
+
+    const auto base_dir =
+        Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "sshared" / *sshared_id;
+    const auto mount_ssd_dir = base_dir / std::string_view{id, id_len};
+
+    std::error_code ec;
+    const bool exists = std::filesystem::is_directory(mount_ssd_dir, ec);
+    if (option == 0) {
+        if (!exists) {
+            return ORBIS_APP_CONTENT_ERROR_NOT_FOUND;
+        }
+    } else {
+        if (!exists && std::filesystem::exists(base_dir, ec)) {
+            u32 dir_count = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(base_dir, ec)) {
+                if (entry.is_directory(ec)) {
+                    ++dir_count;
+                }
+            }
+            if (dir_count >= 8) {
+                return ORBIS_APP_CONTENT_ERROR_SMALL_SHARED_DATA_LIMIT;
+            }
+        }
+        const auto space_dir =
+            exists ? mount_ssd_dir : Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        const auto space_info = std::filesystem::space(space_dir, ec);
+        if (!ec && space_info.available < size_mb * 1_MB) {
+            return ORBIS_APP_CONTENT_ERROR_NO_SPACE;
+        }
+        std::filesystem::create_directories(mount_ssd_dir, ec);
+        if (ec) {
+            return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+        }
+    }
+
+    SsdMountPoint.copy(mountPoint->data, SsdMountPoint.size());
+    mountPoint->data[SsdMountPoint.size()] = '\0';
+
+    auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
+    mnt->Mount(mount_ssd_dir, std::string{SsdMountPoint});
+    sshared_mounted = true;
+    sshared_dir = mount_ssd_dir;
+    sshared_quota_bytes = option == 1 ? size_mb * 1_MB : 0;
+
+    LOG_INFO(Lib_AppContent, "option = {}, size_mb = {}, mountPoint = {}", option, size_mb,
+             mountPoint->data);
+    return ORBIS_OK;
+}
+
+int PS4_SYSV_ABI sceAppContentSmallSharedDataUnmount(const OrbisAppContentMountPoint* mountPoint) {
+    if (!is_initialized) {
+        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
+    }
+    if (mountPoint == nullptr) {
+        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+    }
+    std::scoped_lock lk{sshared_mutex};
+    if (const s32 ret = ValidateMountedSmallSharedData(mountPoint); ret != ORBIS_OK) {
+        return ret;
+    }
+
+    LOG_INFO(Lib_AppContent, "mountPoint = {}", SsdMountPoint);
+    auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
+    mnt->Unmount(std::string{SsdMountPoint});
+    sshared_mounted = false;
+    sshared_dir.clear();
+    sshared_quota_bytes = 0;
     return ORBIS_OK;
 }
 
