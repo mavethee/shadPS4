@@ -6,6 +6,7 @@
 #include "core/libraries/libs.h"
 #include "usbd.h"
 
+#include <atomic>
 #include <fmt/format.h>
 #include <libusb.h>
 
@@ -25,6 +26,8 @@ s32 libusb_to_orbis_error(int retVal) {
 }
 
 std::shared_ptr<UsbBackend> usb_backend;
+static std::atomic<u32> g_usbctl_flags{0};
+static std::atomic<s32> g_usbctl_value{0};
 
 #if defined(_WIN32)
 bool s_has_removed_driver = false;
@@ -436,23 +439,29 @@ s32 PS4_SYSV_ABI sceUsbdCheckConnected(SceUsbdDeviceHandle* dev_handle) {
     return libusb_to_orbis_error(usb_backend->CheckConnected(dev_handle));
 }
 
-int PS4_SYSV_ABI Func_65F6EF33E38FFF50() {
-    LOG_ERROR(Lib_Usbd, "(STUBBED) called");
+s32 PS4_SYSV_ABI Func_65F6EF33E38FFF50(s32 value) {
+    LOG_ERROR(Lib_Usbd, "(STUBBED) called, value = {}", value);
+    g_usbctl_value.store(value, std::memory_order_relaxed);
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI Func_97F056BAD90AADE7() {
-    LOG_ERROR(Lib_Usbd, "(STUBBED) called");
+s32 PS4_SYSV_ABI Func_97F056BAD90AADE7(s32* out_value) {
+    LOG_ERROR(Lib_Usbd, "(STUBBED) called, out_value = {}", fmt::ptr(out_value));
+    if (out_value == nullptr) {
+        return libusb_to_orbis_error(LIBUSB_ERROR_INVALID_PARAM);
+    }
+    *out_value = g_usbctl_value.load(std::memory_order_relaxed);
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI Func_C55104A33B35B264() {
+s32 PS4_SYSV_ABI Func_C55104A33B35B264() {
     LOG_ERROR(Lib_Usbd, "(STUBBED) called");
-    return ORBIS_OK;
+    return static_cast<s32>(g_usbctl_flags.load(std::memory_order_relaxed) & 1u);
 }
 
-int PS4_SYSV_ABI Func_D56B43060720B1E0() {
+s32 PS4_SYSV_ABI Func_D56B43060720B1E0() {
     LOG_ERROR(Lib_Usbd, "(STUBBED) called");
+    g_usbctl_flags.fetch_or(1u, std::memory_order_relaxed);
     return ORBIS_OK;
 }
 

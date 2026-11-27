@@ -155,10 +155,10 @@ s32 PS4_SYSV_ABI sceUsbdHandleEventsLocked(timeval* tv);
 
 s32 PS4_SYSV_ABI sceUsbdCheckConnected(SceUsbdDeviceHandle* dev_handle);
 
-int PS4_SYSV_ABI Func_65F6EF33E38FFF50();
-int PS4_SYSV_ABI Func_97F056BAD90AADE7();
-int PS4_SYSV_ABI Func_C55104A33B35B264();
-int PS4_SYSV_ABI Func_D56B43060720B1E0();
+s32 PS4_SYSV_ABI Func_65F6EF33E38FFF50(s32 value);
+s32 PS4_SYSV_ABI Func_97F056BAD90AADE7(s32* out_value);
+s32 PS4_SYSV_ABI Func_C55104A33B35B264();
+s32 PS4_SYSV_ABI Func_D56B43060720B1E0();
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
 } // namespace Libraries::Usbd
