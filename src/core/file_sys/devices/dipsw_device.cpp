@@ -55,6 +55,15 @@ std::shared_ptr<BaseDevice> DipswDevice::Create(u32, const char*, s32, u16) {
     return std::make_shared<DipswDevice>();
 }
 
+s32 DipswDevice::CheckBit(u16 index) {
+    if (index >= DipswBitCount) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    std::scoped_lock lk{g_dipsw_mutex};
+    InitDipswStateLocked();
+    return (g_dipsw_bitmap[index >> 3] >> (index & 7)) & 1;
+}
+
 s32 DipswDevice::ioctl(u32 cmd, void* args) {
     std::scoped_lock lk{g_dipsw_mutex};
     InitDipswStateLocked();

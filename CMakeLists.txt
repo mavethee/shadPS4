@@ -279,6 +279,7 @@ if (ENABLE_SYSTEM_LIBRARIES)
     find_package(xbyak 7.07 CONFIG)
     find_package(xxHash 0.8.2 MODULE)
     find_package(ZArchive 0.1.2 MODULE)
+    find_package(SQLite3 MODULE)
     find_package(ZLIB 1.3 MODULE)
     find_package(Zydis 5.0.0 MODULE)
     find_package(zstd 1.5.6 CONFIG)
@@ -483,6 +484,8 @@ set(SYSTEM_LIBS src/core/libraries/system/commondialog.cpp
                 src/core/libraries/disc_map/disc_map.cpp
                 src/core/libraries/disc_map/disc_map.h
                 src/core/libraries/disc_map/disc_map_codes.h
+                src/core/libraries/fs_internal_for_vsh/fs_internal_for_vsh.cpp
+                src/core/libraries/fs_internal_for_vsh/fs_internal_for_vsh.h
                 src/core/libraries/ngs2/ngs2.cpp
                 src/core/libraries/ngs2/ngs2.h
                 src/core/libraries/ngs2/ngs2_error.h
@@ -1003,6 +1006,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/file_sys/devices/dipsw_device.h
          src/core/file_sys/devices/dmem_device.cpp
          src/core/file_sys/devices/dmem_device.h
+         src/core/file_sys/devices/ext_storage_device.cpp
+         src/core/file_sys/devices/ext_storage_device.h
          src/core/file_sys/devices/npdrm_device.cpp
          src/core/file_sys/devices/npdrm_device.h
          src/core/file_sys/devices/random_device.cpp
@@ -1013,6 +1018,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/file_sys/devices/urandom_device.h
          src/core/file_sys/devices/srandom_device.cpp
          src/core/file_sys/devices/srandom_device.h
+         src/core/file_sys/devices/srtc_device.cpp
+         src/core/file_sys/devices/srtc_device.h
          src/core/file_sys/devices/zero_device.cpp
          src/core/file_sys/devices/zero_device.h
          src/core/file_sys/directories/base_directory.cpp
@@ -1453,6 +1460,7 @@ target_link_libraries(shadps4 PRIVATE stb::headers lfreist-hwinfo::hwinfo nlohma
 target_link_libraries(shadps4 PRIVATE Freetype::Freetype)
 target_link_libraries(shadps4 PRIVATE libprotobuf)
 target_link_libraries(shadps4 PRIVATE ZArchive::zarchive)
+target_link_libraries(shadps4 PRIVATE SQLite3::SQLite3)
 target_link_libraries(shadps4 PRIVATE zstd::libzstd)
 target_include_directories(shadps4 PRIVATE "${SHADNET_PROTO_OUT}")
 

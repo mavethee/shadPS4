@@ -18,6 +18,7 @@
 #include "core/libraries/content_export/content_export.h"
 #include "core/libraries/disc_map/disc_map.h"
 #include "core/libraries/fiber/fiber.h"
+#include "core/libraries/fs_internal_for_vsh/fs_internal_for_vsh.h"
 #include "core/libraries/game_custom_data_dialog/game_custom_data_dialog.h"
 #include "core/libraries/game_live_streaming/gamelivestreaming.h"
 #include "core/libraries/gnmdriver/gnmdriver.h"
@@ -202,6 +203,7 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
             {"libSceHmd.sprx", Libraries::Hmd::RegisterLib},
             {"libSceHmdSetupDialog.sprx", Libraries::HmdSetupDialog::RegisterLib},
             {"libSceDiscMap.sprx", Libraries::DiscMap::RegisterLib},
+            {"libSceFsInternalForVsh.sprx", Libraries::FsInternalForVsh::RegisterLib},
             {"ulobjmgr.sprx", Libraries::Ulobjmgr::RegisterLib},
             {"libSceSigninDialog.sprx", Libraries::SigninDialog::RegisterLib},
             {"libSceCamera.sprx", Libraries::Camera::RegisterLib},

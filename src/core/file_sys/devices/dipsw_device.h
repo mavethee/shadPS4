@@ -11,6 +11,7 @@ namespace Core::Devices {
 class DipswDevice final : public BaseDevice {
 public:
     static std::shared_ptr<BaseDevice> Create(u32 handle, const char*, s32, u16);
+    static s32 CheckBit(u16 index);
     explicit DipswDevice() = default;
     ~DipswDevice() override = default;
 

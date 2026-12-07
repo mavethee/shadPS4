@@ -18,7 +18,13 @@ public:
 
     enum NpdrmIoctl : u32 {
         GetStatus = 0xc0044e05,
+        InitCmd = 0xc0044e06,
+        FiniCmd = 0xc0044e08,
+        CheckDigest = 0xc00c4e0f,
         GetOpenPsId = 0xc0144e10,
+        CheckCmd11 = 0xc0104e11,
+        ParseRifInfo = 0xc0204e0d,
+        DecryptRif = 0xc0204e0e,
     };
 
     struct StatusArgs {
@@ -26,11 +32,44 @@ public:
     };
     static_assert(sizeof(StatusArgs) == 4);
 
+    struct CheckDigestArgs {
+        u32 arg0;
+        u32 arg1;
+        s32 result;
+    };
+    static_assert(sizeof(CheckDigestArgs) == 12);
+
+    struct CheckCmd11Args {
+        u64 arg0;
+        u32 arg1;
+        s32 result;
+    };
+    static_assert(sizeof(CheckCmd11Args) == 16);
+
     struct GetOpenPsIdArgs {
         std::array<u8, 16> psid;
         s32 result;
     };
     static_assert(sizeof(GetOpenPsIdArgs) == 20);
+
+    struct ParseRifInfoArgs {
+        u8* out_info;
+        const u8* rif_buf;
+        u32 arg2;
+        u32 arg3;
+        s32 result;
+        u32 pad;
+    };
+    static_assert(sizeof(ParseRifInfoArgs) == 32);
+
+    struct DecryptRifArgs {
+        u8* out_key;
+        u8* out_info;
+        const u8* rif_buf;
+        s32 result;
+        u32 pad;
+    };
+    static_assert(sizeof(DecryptRifArgs) == 32);
 
     s32 ioctl(u32 cmd, void* args) override;
 };

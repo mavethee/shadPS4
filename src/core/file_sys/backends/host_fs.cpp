@@ -144,7 +144,7 @@ bool HostDirectory::Next(DirEntry& out) {
     std::error_code ec;
     out.name = entry.path().filename().string();
     out.is_directory = entry.is_directory(ec);
-    out.size = out.is_directory ? 0 : entry.file_size(ec);
+    out.size = 0;
 
     ++m_it;
     return true;
@@ -283,7 +283,19 @@ bool HostFsBackend::Stat(std::string_view rel_path, FileStat& out) {
     if (m_case_sensitive && !ExistsWithExactCase(rel_path)) {
         return false;
     }
-    const auto info = Common::FS::GetFileInfo(Resolve(rel_path));
+    std::optional<Common::FS::FileInfo> info;
+    if (!m_case_sensitive && !rel_path.empty()) {
+        std::filesystem::path direct = m_root;
+        direct /= rel_path;
+        info = Common::FS::GetFileInfo(direct);
+        if (!info && NeedsCaseInsensitiveSearch) {
+            if (const auto resolved = ResolveCaseInsensitive(rel_path)) {
+                info = Common::FS::GetFileInfo(*resolved);
+            }
+        }
+    } else {
+        info = Common::FS::GetFileInfo(Resolve(rel_path));
+    }
     if (!info) {
         return false;
     }
