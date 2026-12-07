@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <span>
 #include <string_view>
 #include <thread>
@@ -316,8 +317,53 @@ s32 PS4_SYSV_ABI get_authinfo(s32 pid, AuthInfoData* p2) {
     return ORBIS_OK;
 }
 
-s32 PS4_SYSV_ABI get_self_auth_info(AuthInfoData* p2) {
-    return get_authinfo(0, p2);
+s32 PS4_SYSV_ABI get_self_auth_info(const char* path, AuthInfoData* p2) {
+    if (path == nullptr || p2 == nullptr) {
+        *Kernel::__Error() = POSIX_EFAULT;
+        return -1;
+    }
+    const auto host_path =
+        Common::Singleton<Core::FileSys::MntPoints>::Instance()->GetHostPath(path);
+    std::error_code ec;
+    if (host_path.empty() || !std::filesystem::exists(host_path, ec)) {
+        *Kernel::__Error() = POSIX_ENOENT;
+        return -1;
+    }
+
+    u64 paid = 0;
+    {
+        std::ifstream file{host_path, std::ios::binary};
+        u32 magic = 0;
+        if (file.read(reinterpret_cast<char*>(&magic), sizeof(magic)) && magic == 0x1d3d154fU) {
+            Core::Loader::Elf elf;
+            elf.Open(host_path);
+            paid = elf.GetSelfAuthId();
+        }
+    }
+
+    if (paid == 0) {
+        const auto& user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        const auto is_under = [&](const std::filesystem::path& dir) {
+            std::error_code rel_ec;
+            const auto rel = std::filesystem::relative(host_path, dir, rel_ec);
+            return !rel_ec && !rel.empty() && *rel.begin() != "..";
+        };
+        if (is_under(user_dir / "system_ex")) {
+            paid = 0x380000000000000fULL;
+        } else if (is_under(user_dir / "system")) {
+            paid = 0x3800000000000001ULL;
+        } else {
+            paid = 0x3100000000000002ULL;
+        }
+    }
+
+    const bool is_system = (paid >> 56) == 0x38;
+    *p2 = {};
+    p2->paid = paid;
+    p2->caps[0] = is_system ? 0x4000000000000000ULL : 0x2000000000000000ULL;
+    LOG_DEBUG(Lib_Kernel, "get_self_auth_info: path={}, paid={:#x}, caps0={:#x}", path, p2->paid,
+              p2->caps[0]);
+    return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceKernelGetUtokenUseSoftwagnerForAcmgr() {
@@ -785,6 +831,7 @@ s32 PS4_SYSV_ABI __sys_regmgr_call(u32 op, u32 key, void* result, void* value, u
     std::scoped_lock lk{s_reg_mutex};
     s_reg.EnsureLoaded();
     constexpr u32 RegKeySystemLanguage = 0x02020000;
+    constexpr u32 RegKeySystemNickname = 0x02050000;
     constexpr u32 RegKeySystemButtonAssign = 0x020b0000;
     constexpr u32 RegKeySystemUpdatePsCode = 0x02800300;
     constexpr u32 RegKeyDateTimezone = 0x05010000;
@@ -792,6 +839,8 @@ s32 PS4_SYSV_ABI __sys_regmgr_call(u32 op, u32 key, void* result, void* value, u
     constexpr u32 RegKeyTimeFormat = 0x05030000;
     constexpr u32 RegKeyDateSummerTime = 0x05040000;
     constexpr u32 RegKeyUserRecoverySlot = 0x07410000;
+    constexpr u32 RegKeyDisplaySafeAreaConfigured = 0x0a0d0000;
+    constexpr u32 RegKeyEnableExtHdd = 0x78408400;
     constexpr u32 RegKeyUserIdBase = 0x07800100;
     constexpr u32 RegKeyUserSlotMask = 0xfff0ffff;
 
@@ -822,6 +871,10 @@ s32 PS4_SYSV_ABI __sys_regmgr_call(u32 op, u32 key, void* result, void* value, u
         case RegKeyUserRecoverySlot:
             // UserService interprets non-negative 0x7410000 as interrupted user recovery.
             return -1;
+        case RegKeyDisplaySafeAreaConfigured:
+            return 1;
+        case RegKeyEnableExtHdd:
+            return 1;
         default:
             return 0;
         }
@@ -881,6 +934,23 @@ s32 PS4_SYSV_ABI __sys_regmgr_call(u32 op, u32 key, void* result, void* value, u
     case 8: // sceRegMgrGetStrInitVal
         if (value == nullptr || len == 0) {
             return set_res(ORBIS_KERNEL_ERROR_EINVAL);
+        }
+        if (key == RegKeySystemNickname) {
+            auto it = s_reg.strs.find(key);
+            if (it == s_reg.strs.end() || it->second.empty()) {
+                std::random_device rd;
+                std::uniform_int_distribution<u32> dist(0, 999);
+                const std::string generated = fmt::format("PS4-{:03d}", dist(rd));
+                it = s_reg.strs.insert_or_assign(key, generated).first;
+                constexpr size_t NicknameSlotSize = 0x41;
+                std::vector<u8> bytes(NicknameSlotSize, 0);
+                std::memcpy(bytes.data(), generated.data(), generated.size());
+                s_reg.PersistEntry(key, RegTypeStr, bytes, static_cast<u16>(generated.size() + 1));
+            }
+            const size_t copy_len = std::min<size_t>(it->second.size(), len - 1);
+            std::memcpy(value, it->second.data(), copy_len);
+            static_cast<char*>(value)[copy_len] = '\0';
+            return set_res(ORBIS_OK);
         }
         if (const auto it = s_reg.strs.find(key); it != s_reg.strs.end()) {
             const size_t copy_len = std::min<size_t>(it->second.size(), len - 1);

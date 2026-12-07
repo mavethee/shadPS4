@@ -52,7 +52,7 @@ using Host::Error;
 thread_local s32 g_net_errno = 0;
 
 constexpr s32 FirstPoolId = 3000;
-constexpr size_t MaxPools = 31;
+constexpr size_t MaxPools = 128;
 constexpr s32 MinPoolSize = 4 * 1024;
 struct Pool {
     bool in_use = false;

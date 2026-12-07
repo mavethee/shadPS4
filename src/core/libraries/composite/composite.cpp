@@ -177,17 +177,19 @@ VideoOut::PixelFormat CanvasPixelFormat(const AmdGpu::Image& canvas) {
     return VideoOut::PixelFormat::A8B8G8R8Srgb;
 }
 
-AmdGpu::ColorBuffer BuildDisplayColorTarget(VAddr addr, u32 pitch, u32 aligned_height) {
+AmdGpu::ColorBuffer BuildDisplayColorTarget(VAddr addr, u32 width, u32 height, u32 pitch,
+                                            u32 aligned_height) {
     AmdGpu::ColorBuffer rt{};
     rt.base_address = static_cast<u32>(addr >> 8);
     rt.pitch.tile_max = (pitch >> 3) - 1U;
     rt.slice.tile_max = ((pitch * aligned_height) >> 6) - 1U;
     rt.info.endian = AmdGpu::ColorBuffer::EndianSwap::None;
     rt.info.format = static_cast<u32>(AmdGpu::DataFormat::Format8_8_8_8);
-    // CB_COLOR_INFO encodes sRGB using number_type=6 (mapped from SnormNz in ColorBuffer).
-    rt.info.number_type = static_cast<u32>(AmdGpu::NumberFormat::SnormNz);
+    rt.info.number_type = static_cast<u32>(AmdGpu::NumberFormat::Unorm);
     rt.info.comp_swap = AmdGpu::ColorBuffer::SwapMode::Alternate;
+    rt.info.blend_clamp = 1;
     rt.attrib.tile_mode_index = AmdGpu::TileMode::Display2DThin;
+    rt.pad0 = (height << 16) | width;
     return rt;
 }
 
@@ -195,7 +197,7 @@ AmdGpu::Image BuildDisplayTexture(VAddr addr, u32 width, u32 height, u32 pitch) 
     AmdGpu::Image tex{};
     tex.base_address = addr >> 8;
     tex.data_format = static_cast<u64>(AmdGpu::DataFormat::Format8_8_8_8);
-    tex.num_format = static_cast<u64>(AmdGpu::NumberFormat::Srgb);
+    tex.num_format = static_cast<u64>(AmdGpu::NumberFormat::Unorm);
     tex.width = width - 1U;
     tex.height = height - 1U;
     tex.dst_sel_x = static_cast<u64>(AmdGpu::CompSwizzle::Blue);
@@ -280,8 +282,8 @@ bool EnsureDisplayBuffersLocked(u16 width, u16 height) {
     g_display_state.color_size = color_size;
     g_display_state.depth_size = depth_size;
     for (u32 i = 0; i < 2; ++i) {
-        g_display_state.color_targets[i] =
-            BuildDisplayColorTarget(g_display_state.color_addr[i], pitch, aligned_height);
+        g_display_state.color_targets[i] = BuildDisplayColorTarget(
+            g_display_state.color_addr[i], width, height, pitch, aligned_height);
         g_display_state.color_textures[i] =
             BuildDisplayTexture(g_display_state.color_addr[i], width, height, pitch);
     }

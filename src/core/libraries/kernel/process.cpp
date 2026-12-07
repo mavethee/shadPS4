@@ -8,6 +8,7 @@
 #include "common/singleton.h"
 #include "core/cpu_patches.h"
 #include "core/emulator_settings.h"
+#include "core/file_sys/devices/dipsw_device.h"
 #include "core/file_sys/fs.h"
 #include "core/libraries/kernel/ipmi.h"
 #include "core/libraries/kernel/kernel.h"
@@ -518,6 +519,15 @@ s32 SpawnGuestProcess(const std::string& guest_path, const std::vector<std::stri
     child->p_dynlib.hle_symbols = Core::PrimaryProc().p_dynlib.hle_symbols;
     child->cusa_name =
         parent.cusa_name.empty() ? Common::ElfInfo::Instance().GameSerial() : parent.cusa_name;
+    constexpr std::string_view sandbox_prefix = "/mnt/sandbox/";
+    if (normalized_sandbox.starts_with(sandbox_prefix)) {
+        const std::string_view leaf =
+            std::string_view{normalized_sandbox}.substr(sandbox_prefix.size());
+        const size_t sep = leaf.find('_');
+        if (sep == 9) {
+            child->cusa_name = std::string{leaf.substr(0, sep)};
+        }
+    }
     child->sandbox_root = std::move(normalized_sandbox);
     child->compiled_sdk_version = parent.compiled_sdk_version;
 
@@ -679,6 +689,73 @@ s32 PS4_SYSV_ABI sceKernelSetProcessPropertyString(const char* prop_name, const 
     return ORBIS_KERNEL_ERROR_MDBG_UNAVAILABLE;
 }
 
+struct OrbisKernelResourceLimit {
+    u32 type;
+    u32 flags;
+    u64 limit;
+    u64 reserved;
+};
+static_assert(sizeof(OrbisKernelResourceLimit) == 0x18);
+
+s32 PS4_SYSV_ABI sceKernelGetResourceLimit(s32 process_type, OrbisKernelResourceLimit* out_limits,
+                                           s32* in_out_count) {
+    if (out_limits == nullptr || in_out_count == nullptr || *in_out_count <= 0) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    constexpr std::array<u32, 11> ResourceTypes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    const s32 count = std::min<s32>(*in_out_count, static_cast<s32>(ResourceTypes.size()));
+    for (s32 i = 0; i < count; ++i) {
+        out_limits[i] = OrbisKernelResourceLimit{
+            .type = ResourceTypes[static_cast<size_t>(i)],
+            .flags = 0,
+            .limit = 0x100000000ULL,
+            .reserved = 0,
+        };
+    }
+    *in_out_count = count;
+    return ORBIS_OK;
+}
+
+s32 PS4_SYSV_ABI sceKernelCreateBudget(s64* out_budget_id, const char* name, s32 process_type,
+                                       u64 unk, s32 count, const OrbisKernelResourceLimit* limits) {
+    if (out_budget_id == nullptr) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    static std::atomic<s64> next_budget_id{1};
+    *out_budget_id = next_budget_id.fetch_add(1, std::memory_order_relaxed);
+    return ORBIS_OK;
+}
+
+s32 PS4_SYSV_ABI sceKernelGetBudget(s64* out_budget_id) {
+    if (out_budget_id == nullptr) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    *out_budget_id = 0;
+    return ORBIS_OK;
+}
+
+s32 PS4_SYSV_ABI sceKernelDeleteBudget(s64 budget_id) {
+    return ORBIS_OK;
+}
+
+s32 PS4_SYSV_ABI sceKernelCheckDipsw(u32 index) {
+    if (index > 0xffff) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    return Core::Devices::DipswDevice::CheckBit(static_cast<u16>(index));
+}
+
+s32 PS4_SYSV_ABI sceKernelIsDevelopmentMode() {
+    return Core::Devices::DipswDevice::CheckBit(0) > 0 ? 1 : 0;
+}
+
+s32 PS4_SYSV_ABI sceKernelIsAssistMode() {
+    if (Core::Devices::DipswDevice::CheckBit(2) > 0) {
+        return 1;
+    }
+    return Core::FileSys::ConsumeVirtualPkgVerifyAllowance() ? 1 : 0;
+}
+
 void RegisterProcess(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("8UVYwy0F2Hk", "libkernel", 1, "libkernel", sceKernelSetProcessName);
     LIB_FUNCTION("fUJRLEbJOuQ", "libkernel", 1, "libkernel", sceKernelGetProcessName);
@@ -686,6 +763,10 @@ void RegisterProcess(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("-W4xI5aVI8w", "libkernel", 1, "libkernel", sceKernelSetProcessProperty);
     LIB_FUNCTION("-W4xI5aVI8w", "libkernel_psmkit", 1, "libkernel", sceKernelSetProcessProperty);
     LIB_FUNCTION("U5HG6wD4smU", "libkernel", 1, "libkernel", sceKernelSetProcessPropertyString);
+    LIB_FUNCTION("S2-4Sh3qnm8", "libkernel", 1, "libkernel", sceKernelGetResourceLimit);
+    LIB_FUNCTION("BVafm-M0GNw", "libkernel", 1, "libkernel", sceKernelCreateBudget);
+    LIB_FUNCTION("OX9wtyjVAJY", "libkernel", 1, "libkernel", sceKernelGetBudget);
+    LIB_FUNCTION("vs+KPSoE7AM", "libkernel", 1, "libkernel", sceKernelDeleteBudget);
     LIB_FUNCTION("xeu-pV8wkKs", "libkernel", 1, "libkernel", sceKernelIsInSandbox);
     LIB_FUNCTION("WB66evu8bsU", "libkernel", 1, "libkernel", sceKernelGetCompiledSdkVersion);
     LIB_FUNCTION("8BrtU9maWG4", "libkernel", 1, "libkernel", sceKernelGetCompiledSdkVersionByPid);
@@ -732,6 +813,9 @@ void RegisterProcess(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("KaK52lYTBIs", "libkernel", 1, "libkernel", posix_execv);
     LIB_FUNCTION("0NJDcQ2B8vE", "libkernel", 1, "libkernel", posix_execvp);
     LIB_FUNCTION("bSDxEpGzmUE", "libkernel", 1, "libkernel", posix_rfork_thread);
+    LIB_FUNCTION("JSNgID8Bupk", "libSceDipsw", 1, "libSceDipsw", sceKernelCheckDipsw);
+    LIB_FUNCTION("UtO0OHMCgmI", "libSceDipsw", 1, "libSceDipsw", sceKernelIsDevelopmentMode);
+    LIB_FUNCTION("PKg59uLpHNI", "libSceDipsw", 1, "libSceDipsw", sceKernelIsAssistMode);
 }
 
 } // namespace Libraries::Kernel

@@ -57,7 +57,7 @@ struct IpmiConnectArgs {
     const void* user_data;
     u64 user_data_size;
     s32* out_status;
-    s32* out_flags;
+    u32* timeout_us;
 };
 
 struct IpmiInvokeSyncArgs {
@@ -713,20 +713,49 @@ s32 PS4_SYSV_ABI ipmimgr_call(u32 op, u32 kid, s32* out_ret, void* args, u64 arg
         std::shared_ptr<IpmiClient> cli;
         std::shared_ptr<IpmiServer> srv;
         IpmiSyncMethodHandler hle;
+        bool timed_out = false;
         {
-            std::scoped_lock lk{g_ipmi_mutex};
+            std::unique_lock lk{g_ipmi_mutex};
             const auto cit = g_clients.find(kid);
             if (cit == g_clients.end()) {
                 return SetPosixErr(POSIX_ESRCH);
             }
             cli = cit->second;
-            if (const auto sit = g_servers_by_name.find(cli->service_name);
-                sit != g_servers_by_name.end()) {
-                srv = sit->second;
-            } else if (const auto hit = g_hle_handlers.find(cli->service_name);
-                       hit != g_hle_handlers.end()) {
-                hle = hit->second;
+            auto find_target = [&]() -> bool {
+                if (const auto sit = g_servers_by_name.find(cli->service_name);
+                    sit != g_servers_by_name.end()) {
+                    srv = sit->second;
+                    return true;
+                }
+                if (const auto hit = g_hle_handlers.find(cli->service_name);
+                    hit != g_hle_handlers.end()) {
+                    hle = hit->second;
+                    return true;
+                }
+                return false;
+            };
+            if (!find_target()) {
+                if (req->timeout_us == nullptr) {
+                    g_ipmi_server_reg_cv.wait(lk, find_target);
+                } else if (*req->timeout_us > 0) {
+                    const auto wait_dur = std::chrono::microseconds(*req->timeout_us);
+                    const auto start = std::chrono::steady_clock::now();
+                    if (!g_ipmi_server_reg_cv.wait_for(lk, wait_dur, find_target)) {
+                        *req->timeout_us = 0;
+                        timed_out = true;
+                    } else {
+                        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - start);
+                        const auto rem = (elapsed < wait_dur) ? (wait_dur - elapsed).count() : 0;
+                        *req->timeout_us = static_cast<u32>(rem);
+                    }
+                }
             }
+        }
+        if (timed_out) {
+            LOG_WARNING(Lib_Kernel, "IPMI connect timed out waiting for service '{}'",
+                        cli->service_name);
+            return SetPosixErr(POSIX_ETIMEDOUT);
         }
         if (!srv && !hle) {
             LOG_WARNING(Lib_Kernel, "IPMI connect failed: service '{}' not registered",
@@ -1758,6 +1787,7 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
             }
             case 0xaa110014: // sceApplicationNotifyVshReady
             case 0xaa110015: // sceApplicationNotifyVshMainOnStandby
+            case 0xaa110023: // sceApplicationNotifyPhase
                 return SetOpRet(out_op_ret, ORBIS_OK);
             default:
                 LOG_WARNING(Lib_Kernel, "IPMI SceSysCoreApp unhandled method={:#x} (in={}, out={})",
@@ -1967,13 +1997,46 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
                            : Libraries::UserService::ORBIS_USER_SERVICE_USER_ID_INVALID;
             };
 
-            const auto fill_device_info = [&](u64 device_id, s32 user_id, u8* dst) {
+            const auto fill_device_info = [&](u64 device_id, s32 user_id,
+                                              const Input::GameController* ctrl, u8* dst) {
                 u32 scratch = 0;
                 {
                     std::scoped_lock lk{g_mbus_mutex};
                     if (const auto it = g_mbus_device_scratch.find(device_id);
                         it != g_mbus_device_scratch.end()) {
                         scratch = it->second;
+                    }
+                }
+                u32 charge_status = 2;
+                u32 battery_level = 100;
+                if (ctrl != nullptr) {
+                    const SDL_PowerState power =
+                        ctrl->m_power_state.load(std::memory_order_relaxed);
+                    const int percent = ctrl->m_battery_percent.load(std::memory_order_relaxed);
+                    switch (power) {
+                    case SDL_POWERSTATE_ON_BATTERY:
+                        if (percent >= 0) {
+                            charge_status = 0;
+                            battery_level = static_cast<u32>(std::clamp(percent, 0, 100));
+                        } else {
+                            charge_status = 4;
+                            battery_level = 0;
+                        }
+                        break;
+                    case SDL_POWERSTATE_CHARGING:
+                        charge_status = 1;
+                        battery_level =
+                            percent >= 0 ? static_cast<u32>(std::clamp(percent, 0, 100)) : 0;
+                        break;
+                    case SDL_POWERSTATE_CHARGED:
+                    case SDL_POWERSTATE_NO_BATTERY:
+                        charge_status = 2;
+                        battery_level = 100;
+                        break;
+                    default:
+                        charge_status = 4;
+                        battery_level = 0;
+                        break;
                     }
                 }
                 std::array<u8, kDeviceInfoSize> info{};
@@ -1984,6 +2047,8 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
                 // Function entry 0 at +0x18 (16 bytes): type=0 (Pad), sub_type=0, state=0 (active).
                 std::memcpy(info.data() + 0x14, &kNumFunctions, sizeof(kNumFunctions));
                 std::memcpy(info.data() + 0xc8, &user_id, sizeof(user_id));
+                std::memcpy(info.data() + 0xd8, &charge_status, sizeof(charge_status));
+                std::memcpy(info.data() + 0xdc, &battery_level, sizeof(battery_level));
                 std::memcpy(info.data() + 0xe0, &scratch, sizeof(scratch));
                 std::memcpy(info.data() + 0xe4, &kSonyVid, sizeof(kSonyVid));
                 std::memcpy(info.data() + 0xe6, &kDs4Pid, sizeof(kDs4Pid));
@@ -2040,7 +2105,7 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
                     return SetOpRet(out_op_ret, kMbusErrNotFound);
                 }
                 const s32 user_id = resolve_device_user(req.device_id, ctrl->user_id);
-                fill_device_info(req.device_id, user_id, static_cast<u8*>(out_buf[0].data));
+                fill_device_info(req.device_id, user_id, ctrl, static_cast<u8*>(out_buf[0].data));
                 out_buf[0].out_size = kDeviceInfoSize;
                 return SetOpRet(out_op_ret, ORBIS_OK);
             }
@@ -2125,7 +2190,7 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
                         (req.user_id != -1 && req.user_id != user_id)) {
                         continue;
                     }
-                    fill_device_info(device_id, user_id,
+                    fill_device_info(device_id, user_id, ctrl,
                                      dst + static_cast<size_t>(count) * kDeviceInfoSize);
                     ++count;
                 }

@@ -297,6 +297,14 @@ struct LncUtilClientState {
 std::mutex g_lnc_clients_mutex;
 std::unordered_map<s32, std::shared_ptr<LncUtilClientState>> g_lnc_clients;
 
+struct ShellCoreUtilClientState {
+    std::mutex call_mutex;
+    u32 ipmi_client_kid{0};
+};
+
+std::mutex g_shellcore_util_clients_mutex;
+std::unordered_map<s32, std::shared_ptr<ShellCoreUtilClientState>> g_shellcore_util_clients;
+
 s32 LncIpmiResult(s32 call_ret, s32 out_ret) {
     if (call_ret == 0) {
         return out_ret;
@@ -1354,9 +1362,135 @@ int PS4_SYSV_ABI sceShellCoreUtilActivateTerm(int handle) {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceShellCoreUtilChangeRunLevel() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceShellCoreUtilChangeRunLevel(int run_level) {
+    if (!Kernel::WaitForIpmiService("SceShellCoreUtil", std::chrono::milliseconds{0})) {
+        LOG_WARNING(Lib_SystemService, "SceShellCoreUtil IPMI service unavailable for run_level={}",
+                    run_level);
+        return ORBIS_OK;
+    }
+
+    const s32 pid = Core::CurProc().pid;
+    std::shared_ptr<ShellCoreUtilClientState> state;
+    {
+        std::scoped_lock lk{g_shellcore_util_clients_mutex};
+        auto& slot = g_shellcore_util_clients[pid];
+        if (!slot) {
+            slot = std::make_shared<ShellCoreUtilClientState>();
+        }
+        state = slot;
+    }
+
+    std::scoped_lock call_lk{state->call_mutex};
+    if (state->ipmi_client_kid == 0) {
+        std::array<u8, 0x150> client_cfg{};
+        const u64 cfg_size = client_cfg.size();
+        const u32 sync_max = 1;
+        const u64 io_limit = 0x0f00;
+        const u32 async_max = 1;
+        const u32 num_evf = 1;
+        const u32 num_msg_q = 1;
+        std::memcpy(client_cfg.data() + 0x00, &cfg_size, sizeof(cfg_size));
+        std::memcpy(client_cfg.data() + 0x08, &sync_max, sizeof(sync_max));
+        std::memcpy(client_cfg.data() + 0x10, &io_limit, sizeof(io_limit));
+        std::memcpy(client_cfg.data() + 0x18, &io_limit, sizeof(io_limit));
+        std::memcpy(client_cfg.data() + 0x20, &async_max, sizeof(async_max));
+        std::memcpy(client_cfg.data() + 0x28, &io_limit, sizeof(io_limit));
+        std::memcpy(client_cfg.data() + 0x30, &io_limit, sizeof(io_limit));
+        std::memcpy(client_cfg.data() + 0x38, &num_evf, sizeof(num_evf));
+        std::memcpy(client_cfg.data() + 0x140, &num_msg_q, sizeof(num_msg_q));
+
+        struct {
+            void* user_impl;
+            const char* service_name;
+            const void* config;
+        } create_args{nullptr, "SceShellCoreUtil", client_cfg.data()};
+        s32 kid = 0;
+        s32 rc = Kernel::ipmimgr_call(0x002, 0, &kid, &create_args, sizeof(create_args),
+                                      LncIpmiMagicSentinel);
+        if (rc < 0 || kid <= 0) {
+            return LncIpmiResult(rc, ORBIS_KERNEL_ERROR_ESRCH);
+        }
+
+        s32 out_status = 0;
+        s32 out_ret = 0;
+        struct {
+            const void* user_data;
+            u64 user_data_size;
+            s32* out_status;
+            s32* out_flags;
+        } conn_args{nullptr, 0, &out_status, nullptr};
+        rc = Kernel::ipmimgr_call(0x400, static_cast<u32>(kid), &out_ret, &conn_args,
+                                  sizeof(conn_args), LncIpmiMagicSentinel);
+        const s32 conn_err = (rc < 0 || out_ret != 0) ? LncIpmiResult(rc, out_ret) : out_status;
+        if (conn_err < 0) {
+            s32 dummy = 0;
+            Kernel::ipmimgr_call(0x003, static_cast<u32>(kid), &dummy, nullptr, 0,
+                                 LncIpmiMagicSentinel);
+            return conn_err;
+        }
+        state->ipmi_client_kid = static_cast<u32>(kid);
+    }
+
+    const s32 level = run_level;
+    const Kernel::IpmiDataInfo in_info{&level, sizeof(level)};
+    u32 handle = 0;
+    {
+        struct {
+            u32 method_id;
+            u32 evf_index;
+            u64 evf_bits;
+            u32 num_in;
+            u32 pad;
+            const Kernel::IpmiDataInfo* in_data;
+            u32* out_handle;
+            u32 mode;
+            u32 pad2;
+        } async_args{0, 0, 1, 1, 0, &in_info, &handle, 1, 0};
+        s32 out_ret = 0;
+        const s32 rc = Kernel::ipmimgr_call(0x241, state->ipmi_client_kid, &out_ret, &async_args,
+                                            sizeof(async_args), LncIpmiMagicSentinel);
+        const s32 err = LncIpmiResult(rc, out_ret);
+        if (err < 0) {
+            return err;
+        }
+    }
+
+    {
+        u64 out_bits = 0;
+        struct {
+            u32 index;
+            u64 bits;
+            u32 mode;
+            u64* out_bits;
+            u32* timeout_us;
+        } wait_args{0, 1, 0x21, &out_bits, nullptr};
+        s32 out_ret = 0;
+        const s32 rc = Kernel::ipmimgr_call(0x490, state->ipmi_client_kid, &out_ret, &wait_args,
+                                            sizeof(wait_args), LncIpmiMagicSentinel);
+        const s32 err = LncIpmiResult(rc, out_ret);
+        if (err < 0) {
+            return err;
+        }
+    }
+
+    s32 op_ret = 0;
+    {
+        struct {
+            u32 method_id;
+            u32 handle;
+            s32* out_op_ret;
+            u32 num_out;
+            u32 pad;
+            Kernel::IpmiBufferInfo* out_buf;
+            u32 mode;
+            u32 pad2;
+        } res_args{1, handle, &op_ret, 0, 0, nullptr, 1, 0};
+        s32 out_ret = 0;
+        const s32 rc = Kernel::ipmimgr_call(0x243, state->ipmi_client_kid, &out_ret, &res_args,
+                                            sizeof(res_args), LncIpmiMagicSentinel);
+        const s32 err = LncIpmiResult(rc, out_ret);
+        return err < 0 ? err : op_ret;
+    }
 }
 
 int PS4_SYSV_ABI sceShellCoreUtilChangeToStaffModeForIDU() {
@@ -1839,9 +1973,23 @@ int PS4_SYSV_ABI sceShellCoreUtilGetTitleWorkaroundFileString() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceShellCoreUtilGetUIStatus() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceShellCoreUtilGetUIStatus(u64* status) {
+    if (status == nullptr) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    *status = 0;
+    u64 ef = 0;
+    const int open_ret = Kernel::sceKernelOpenEventFlag(&ef, "SceShellCoreUtilUIStatus");
+    if (open_ret < 0) {
+        return open_ret;
+    }
+    const int poll_ret = Kernel::sceKernelPollEventFlag(ef, ~0ULL, 0x02, status);
+    Kernel::sceKernelCloseEventFlag(ef);
+    if (poll_ret == ORBIS_KERNEL_ERROR_EBUSY) {
+        *status = 0;
+        return ORBIS_OK;
+    }
+    return poll_ret < 0 ? poll_ret : ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceShellCoreUtilGetUserFocus() {
@@ -2259,9 +2407,20 @@ int PS4_SYSV_ABI sceShellCoreUtilSetSystemBGWaveState() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceShellCoreUtilSetUIStatus() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceShellCoreUtilSetUIStatus(u64 bits, u64 mask) {
+    u64 ef = 0;
+    const int open_ret = Kernel::sceKernelOpenEventFlag(&ef, "SceShellCoreUtilUIStatus");
+    if (open_ret < 0) {
+        return open_ret;
+    }
+    const int clear_ret = Kernel::sceKernelClearEventFlag(ef, ~mask | bits);
+    if (clear_ret < 0) {
+        Kernel::sceKernelCloseEventFlag(ef);
+        return clear_ret;
+    }
+    const int set_ret = Kernel::sceKernelSetEventFlag(ef, bits & mask);
+    Kernel::sceKernelCloseEventFlag(ef);
+    return set_ret < 0 ? set_ret : ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceShellCoreUtilSetUserFocus() {
