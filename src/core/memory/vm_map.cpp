@@ -318,6 +318,10 @@ s32 VmMap::MapMemory(VAddr* out_addr, u64 size, MemoryProt prot, MemoryProt max_
             }
         }
 
+        if (True(eflags & VmEntryFlags::NoFault)) {
+            impl.Protect(addr, size, MemoryPermission::None);
+        }
+
         auto [prev, found] = LookupEntry(addr);
         const bool fresh_anon = !object || (True(flags & MemoryMapFlags::Anon) &&
                                             object->type == VmObjectType::Default);
