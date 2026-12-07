@@ -25,18 +25,18 @@ static Core::DynlibsInfo& ActiveTlsDynlib(std::shared_ptr<Core::Proc>& keeper) {
     return Core::PrimaryProc().p_dynlib;
 }
 
-Core::Tcb* TcbCtor(Pthread* thread, int initial) {
+Core::Tcb* TcbCtor(Pthread* thread, HostThreadContext* host_ctx, int initial) {
     std::scoped_lock lk{RtldLock};
 
     std::shared_ptr<Core::Proc> keeper;
     auto& dl = ActiveTlsDynlib(keeper);
-    if (thread != nullptr) {
-        if (auto* host_ctx = thread->GetHostContext()) {
-            host_ctx->tls_dl = &dl;
-        }
-    }
     auto* addr_out = dl.AllocateTls(initial);
     ASSERT_MSG(addr_out, "Unable to allocate guest TCB");
+
+    if (host_ctx != nullptr) {
+        host_ctx->tls_dl = &dl;
+        host_ctx->tls_alloc_base = addr_out;
+    }
 
     const auto static_tls_size = dl.tls_static_space;
     auto* tcb = reinterpret_cast<Core::Tcb*>(static_cast<u8*>(addr_out) + static_tls_size);
@@ -53,17 +53,18 @@ Core::Tcb* TcbCtor(Pthread* thread, int initial) {
     return tcb;
 }
 
-void TcbDtor(Core::Tcb* oldtls) {
+void TcbDtor(Core::Tcb* oldtls, HostThreadContext* host_ctx) {
     std::scoped_lock lk{RtldLock};
     auto* dtv_table = oldtls->tcb_dtv;
 
     std::shared_ptr<Core::Proc> keeper;
-    auto* dl_ptr = g_curhostthread != nullptr ? g_curhostthread->tls_dl : nullptr;
+    auto* dl_ptr = host_ctx != nullptr ? host_ctx->tls_dl : nullptr;
     auto& dl = dl_ptr != nullptr ? *dl_ptr : ActiveTlsDynlib(keeper);
     const u32 num_dtvs = dtv_table[1].counter;
 
-    const u32 static_tls_size = dl.tls_static_space;
-    u8* tls_base = (u8*)oldtls - static_tls_size;
+    u8* tls_base = (host_ctx != nullptr && host_ctx->tls_alloc_base != nullptr)
+                       ? static_cast<u8*>(host_ctx->tls_alloc_base)
+                       : (reinterpret_cast<u8*>(oldtls) - dl.tls_static_space);
 
     for (u32 i = 1; i <= num_dtvs; i++) {
         u8* dtv_ptr = dtv_table[i + 1].pointer;

@@ -358,6 +358,8 @@ public:
     u32 tls_max{};
     size_t tls_static_space{};
     void* primary_tls_base{};
+    std::mutex tls_alloc_mutex;
+    std::unordered_set<void*> host_tls_allocs;
     bool dags_dirty{true};
     bool is_system_proc{false};
     AppHeapAPI heap_api{};
@@ -415,6 +417,8 @@ struct Proc {
     bool has_custom_app_info{false};
     std::array<u8, 0x48> raw_app_info{};
     void PS4_SYSV_ABI (*thread_dtor)(){};
+    std::array<Libraries::Kernel::Sigaction, 128> posix_actions{};
+    std::array<Libraries::Kernel::OrbisKernelExceptionHandler, 128> sce_exception_handlers{};
     std::vector<std::string> entry_args{};
     EntryParams entry_params{};
     DynlibsInfo p_dynlib;

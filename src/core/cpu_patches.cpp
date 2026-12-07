@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <unordered_set>
 #include <vector>
 #include <Zydis/Zydis.h>
@@ -1080,6 +1081,7 @@ struct PatchModule {
           trampoline_gen(trampoline_size, trampoline_ptr) {}
 };
 static std::map<u64, PatchModule> modules;
+static std::shared_mutex modules_mutex;
 
 static bool HandleTrampolineError(PatchModule* module, const Xbyak::Error& error) {
     if (static_cast<int>(error) != Xbyak::ERR_CODE_IS_TOO_BIG) {
@@ -1293,6 +1295,7 @@ static void SetRdtscResult(void* ctx, u64 guest_tsc, std::optional<u32> tsc_aux)
 }
 
 static bool TryExecuteScaledRdtscTrap(void* ctx, void* code_address) {
+    std::shared_lock modules_lock{modules_mutex};
     auto* module = GetContainingModule(code_address);
     if (module == nullptr) {
         return false;
@@ -1472,6 +1475,7 @@ static bool TryExecuteIllegalInstruction(void* ctx, void* code_address) {
 
 static bool TryPatchJit(void* code_address) {
     auto* code = static_cast<u8*>(code_address);
+    std::shared_lock modules_lock{modules_mutex};
     auto* module = GetContainingModule(code);
     if (module == nullptr) {
         return false;
@@ -1489,6 +1493,7 @@ static bool TryPatchJit(void* code_address) {
 
 static void TryPatchAot(void* code_address, u64 code_size) {
     auto* code = static_cast<u8*>(code_address);
+    std::shared_lock modules_lock{modules_mutex};
     auto* module = GetModule(code);
     if (module == nullptr) {
         return;
@@ -2252,6 +2257,7 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                                                  bool rdtsc_only = false,
                                                  RdtscPatchStats* rdtsc_stats = nullptr) {
     RedZonePatchResult result{};
+    std::shared_lock modules_lock{modules_mutex};
     auto* module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
     if (module == nullptr || function_starts.empty()) {
         return result;
@@ -2867,6 +2873,7 @@ static u8* FindScalarCompareInstructionStart(u8* opcode, const u8* lower_bound) 
 /// The bytes after the last range are skipped, as they hold read-only data.
 static void PatchUncoveredCpuInstructions(u64 segment_addr, const AddressRanges& covered_ranges,
                                           RedZonePatchResult& result) {
+    std::shared_lock modules_lock{modules_mutex};
     auto* module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
     if (module == nullptr) {
         return;
@@ -2910,6 +2917,7 @@ static void PatchUncoveredCpuInstructions(u64 segment_addr, const AddressRanges&
 
 static void PatchUncoveredRdtsc(u64 segment_addr, u64 segment_size,
                                 const AddressRanges& covered_ranges, RdtscPatchStats& stats) {
+    std::shared_lock modules_lock{modules_mutex};
     auto* module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
     if (module == nullptr || segment_size == 0) {
         return;
@@ -3168,9 +3176,11 @@ static bool PatchesIllegalInstructionHandler(void* context) {
     }
 #if defined(_WIN32)
     // Windows static guest red-zone protection
-    const bool inspect_short_cpu_patch =
-        !WindowsGuestRedZoneProtection::IsStaticPatchingEnabled() ||
-        GetContainingModule(code_address) != nullptr;
+    bool inspect_short_cpu_patch = !WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
+    if (!inspect_short_cpu_patch) {
+        std::shared_lock modules_lock{modules_mutex};
+        inspect_short_cpu_patch = GetContainingModule(code_address) != nullptr;
+    }
 #else
     constexpr bool inspect_short_cpu_patch = true;
 #endif
@@ -3217,6 +3227,7 @@ void RegisterPatchModule(void* module_ptr, u64 module_size, void* trampoline_are
     std::call_once(init_flag, PatchesInit);
 
     const auto module_addr = reinterpret_cast<u64>(module_ptr);
+    std::unique_lock modules_lock{modules_mutex};
     modules.emplace(std::piecewise_construct, std::forward_as_tuple(module_addr),
                     std::forward_as_tuple(static_cast<u8*>(module_ptr), module_size,
                                           static_cast<u8*>(trampoline_area_ptr),
@@ -3224,6 +3235,7 @@ void RegisterPatchModule(void* module_ptr, u64 module_size, void* trampoline_are
 }
 
 void UnregisterPatchModule(void* module_ptr) {
+    std::unique_lock modules_lock{modules_mutex};
     modules.erase(reinterpret_cast<u64>(module_ptr));
 }
 

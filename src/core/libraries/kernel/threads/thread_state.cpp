@@ -26,8 +26,15 @@ HostThreadContext* GetHostThreadContext(Pthread* thread) {
     return ThrState::Instance()->GetHostContext(thread);
 }
 
-Core::Tcb* TcbCtor(Pthread* thread, int initial);
-void TcbDtor(Core::Tcb* oldtls);
+std::shared_ptr<HostThreadContext> GetHostThreadContextShared(Pthread* thread) {
+    if (thread == nullptr) {
+        return nullptr;
+    }
+    return ThrState::Instance()->GetHostContextShared(thread);
+}
+
+Core::Tcb* TcbCtor(Pthread* thread, HostThreadContext* host_ctx, int initial);
+void TcbDtor(Core::Tcb* oldtls, HostThreadContext* host_ctx);
 
 ThreadState::ThreadState() {
     // Reserve memory for maximum amount of threads allowed.
@@ -43,22 +50,47 @@ ThreadState::ThreadState() {
 }
 
 void ThreadState::Collect(Pthread* curthread) {
+    Core::DynlibsInfo* cur_dl = nullptr;
+    if (curthread != nullptr) {
+        if (auto* cur_ctx = curthread->GetHostContext()) {
+            cur_dl = cur_ctx->tls_dl;
+        }
+    }
     boost::container::small_vector<Pthread*, 8> work_list;
     {
         std::scoped_lock lk{thread_list_lock};
         for (auto it = gc_list.begin(); it != gc_list.end();) {
             Pthread* td = *it;
-            if (td->tid != TidTerminated) {
+            if (td->tid.load(std::memory_order_acquire) != TidTerminated) {
                 ++it;
                 continue;
             }
-            std::scoped_lock wait_lock{td->GetHostContext()->join_wait_mutex};
-            FreeStack(&td->attr);
+            auto* td_ctx = td->GetHostContext();
+            // Only reap threads from the same process so TcbDtor frees TLS on the matching
+            // libSceLibcInternal heap and TLS context.
+            if (cur_dl != nullptr && td_ctx != nullptr && td_ctx->tls_dl != nullptr &&
+                td_ctx->tls_dl != cur_dl) {
+                ++it;
+                continue;
+            }
             work_list.push_back(td);
             it = gc_list.erase(it);
+            gc_count.fetch_sub(1, std::memory_order_relaxed);
         }
     }
     for (Pthread* td : work_list) {
+        if (auto td_ctx = GetHostContextShared(td)) {
+            {
+                std::scoped_lock wait_lock{td_ctx->join_wait_mutex};
+            }
+            if (td_ctx->native_thr) {
+                td_ctx->native_thr->Join();
+            }
+        }
+        {
+            std::scoped_lock lk{thread_list_lock};
+            FreeStack(&td->attr);
+        }
         Free(curthread, td);
     }
 }
@@ -67,7 +99,7 @@ void ThreadState::TryCollect(Pthread* thread) {
     SCOPE_EXIT {
         thread->GetLock().unlock();
     };
-    if (!thread->ShouldCollect()) {
+    if (!thread->ShouldCollect() || True(thread->tlflags & ThreadListFlags::InGcList)) {
         return;
     }
 
@@ -76,9 +108,11 @@ void ThreadState::TryCollect(Pthread* thread) {
     std::scoped_lock lk{thread_list_lock};
     thread->GetLock().lock();
     thread->refcount--;
-    if (thread->ShouldCollect()) {
+    if (thread->ShouldCollect() && False(thread->tlflags & ThreadListFlags::InGcList)) {
+        thread->tlflags |= ThreadListFlags::InGcList;
         threads.erase(thread);
         gc_list.push_back(thread);
+        gc_count.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -88,12 +122,10 @@ Pthread* ThreadState::Alloc(Pthread* curthread) {
         if (GcNeeded()) {
             Collect(curthread);
         }
+        std::scoped_lock lk{free_thread_lock};
         if (!free_threads.empty()) {
-            std::scoped_lock lk{free_thread_lock};
-            if (!free_threads.empty()) {
-                thread = free_threads.back();
-                free_threads.pop_back();
-            }
+            thread = free_threads.back();
+            free_threads.pop_back();
         }
     }
     if (thread == nullptr) {
@@ -107,12 +139,14 @@ Pthread* ThreadState::Alloc(Pthread* curthread) {
             return nullptr;
         }
     }
+    auto ctx = std::make_shared<HostThreadContext>();
+    ctx->sleepqueue = new SleepQueue{};
     Core::Tcb* tcb = nullptr;
     if (curthread != nullptr) {
         std::scoped_lock lk{tcb_lock};
-        tcb = TcbCtor(thread, 0 /* not initial tls */);
+        tcb = TcbCtor(thread, ctx.get(), 0 /* not initial tls */);
     } else {
-        tcb = TcbCtor(thread, 1 /* initial tls */);
+        tcb = TcbCtor(thread, ctx.get(), 1 /* initial tls */);
     }
     if (tcb != nullptr) {
         // Initialize thread struct memory to 0. This is safe since it will be constructed
@@ -120,13 +154,12 @@ Pthread* ThreadState::Alloc(Pthread* curthread) {
         std::memset(static_cast<void*>(thread), 0, sizeof(Pthread));
         std::construct_at(thread);
         thread->tcb = tcb;
-        auto ctx = std::make_unique<HostThreadContext>();
-        ctx->sleepqueue = new SleepQueue{};
         {
             std::scoped_lock lk{host_ctx_lock};
             host_contexts[thread] = std::move(ctx);
         }
     } else {
+        delete ctx->sleepqueue;
         thread_heap.Free(thread);
         total_threads.fetch_sub(1);
         thread = nullptr;
@@ -135,21 +168,26 @@ Pthread* ThreadState::Alloc(Pthread* curthread) {
 }
 
 void ThreadState::Free(Pthread* curthread, Pthread* thread) {
-    if (curthread != nullptr) {
-        std::scoped_lock lk{tcb_lock};
-        TcbDtor(thread->tcb);
-    } else {
-        TcbDtor(thread->tcb);
-    }
-    thread->tcb = nullptr;
-    SleepQueue* sleepqueue = nullptr;
+    std::shared_ptr<HostThreadContext> host_ctx;
     {
         std::scoped_lock lk{host_ctx_lock};
         auto it = host_contexts.find(thread);
         if (it != host_contexts.end()) {
-            sleepqueue = it->second->sleepqueue;
+            host_ctx = std::move(it->second);
             host_contexts.erase(it);
         }
+    }
+    if (curthread != nullptr) {
+        std::scoped_lock lk{tcb_lock};
+        TcbDtor(thread->tcb, host_ctx.get());
+    } else {
+        TcbDtor(thread->tcb, host_ctx.get());
+    }
+    thread->tcb = nullptr;
+    SleepQueue* sleepqueue = nullptr;
+    if (host_ctx) {
+        sleepqueue = host_ctx->sleepqueue;
+        host_ctx->sleepqueue = nullptr;
     }
     bool should_free;
     {

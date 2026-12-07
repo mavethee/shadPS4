@@ -264,6 +264,7 @@ using PthreadAttrT = PthreadAttr*;
 static_assert(sizeof(PthreadAttr) == 0x40);
 
 static constexpr u32 ThrStackDefault = 64_KB;
+static constexpr u32 ThrStackDefaultSystem = 2_MB;
 static constexpr u32 ThrStackInitial = 2_MB;
 static constexpr u32 ThrPageSize = 16_KB;
 static constexpr u32 ThrGuardDefault = ThrPageSize;
@@ -325,10 +326,12 @@ enum class ThreadListFlags : u32 {
     InTdList = 2,
     InGcList = 4,
 };
+DECLARE_ENUM_FLAG_OPERATORS(ThreadListFlags)
 
 using PthreadEntryFunc = void* PS4_SYSV_ABI (*)(void*);
 
 constexpr s32 TidTerminated = 1;
+constexpr u32 PthreadMaxDeferWaiters = 50;
 
 struct SleepQueue;
 
@@ -350,8 +353,10 @@ struct HostThreadContext {
 
     SleepQueue* sleepqueue{nullptr};
     void* wchan{nullptr};
+    std::array<std::shared_ptr<HostThreadContext>, PthreadMaxDeferWaiters> defer_waiter_contexts{};
     Core::Proc* owner_proc{nullptr};
     Core::DynlibsInfo* tls_dl{nullptr};
+    void* tls_alloc_base{nullptr};
 
     std::array<std::atomic<u32>, 128> pending_signal_counts{};
     std::array<std::atomic<u32>, 4> guest_sigmask{};
@@ -368,10 +373,11 @@ extern thread_local HostThreadContext* g_curhostthread;
 extern thread_local Pthread* g_curthread;
 
 HostThreadContext* GetHostThreadContext(Pthread* thread);
+std::shared_ptr<HostThreadContext> GetHostThreadContextShared(Pthread* thread);
 
 struct Pthread {
     static constexpr u32 ThrMagic = 0xd09ba115U;
-    static constexpr u32 MaxDeferWaiters = 50;
+    static constexpr u32 MaxDeferWaiters = PthreadMaxDeferWaiters;
 
     // 0x00
     std::atomic<s64> tid{0};
@@ -491,6 +497,10 @@ struct Pthread {
         return GetHostThreadContext(const_cast<Pthread*>(this));
     }
 
+    std::shared_ptr<HostThreadContext> GetHostContextShared() const {
+        return GetHostThreadContextShared(const_cast<Pthread*>(this));
+    }
+
     std::mutex& GetLock() const {
         return GetHostContext()->lock;
     }
@@ -508,7 +518,7 @@ struct Pthread {
     }
 
     void Wake() {
-        if (auto* ctx = GetHostContext()) {
+        if (auto ctx = GetHostContextShared()) {
             ctx->wake_sema.release();
         }
     }
@@ -580,18 +590,19 @@ struct Pthread {
     }
 
     void WakeAll() {
+        auto* cur_ctx = GetHostContext();
         for (int i = 0; i < nwaiter_defer; i++) {
-            auto* waiter = reinterpret_cast<WakeSemaphore*>(defer_waiters[i]);
             defer_waiters[i] = nullptr;
-            if (waiter != nullptr) {
-                waiter->release();
+            if (cur_ctx != nullptr && cur_ctx->defer_waiter_contexts[i] != nullptr) {
+                auto waiter_ctx = std::move(cur_ctx->defer_waiter_contexts[i]);
+                waiter_ctx->wake_sema.release();
             }
         }
         nwaiter_defer = 0;
     }
 
     void ClearWake() {
-        if (auto* ctx = GetHostContext()) {
+        if (auto ctx = GetHostContextShared()) {
             while (ctx->wake_sema.try_acquire_pending()) {
             }
         }
@@ -708,6 +719,7 @@ using PthreadT = Pthread*;
 
 extern thread_local Pthread* g_curthread;
 
+PthreadAttr DefaultPthreadAttr();
 void PthreadTestCancel();
 void PthreadCancelInterrupt() noexcept;
 #ifndef _WIN32
@@ -722,8 +734,13 @@ s32 PS4_SYSV_ABI sceKernelWaitSema(u64 sem, s32 needCount, u32* pTimeout);
 s32 PS4_SYSV_ABI sceKernelSignalSema(u64 sem, s32 signalCount);
 s32 PS4_SYSV_ABI sceKernelPollSema(u64 sem, s32 needCount);
 s32 PS4_SYSV_ABI sceKernelDeleteSema(u64 sem);
+struct OrbisKernelEventFlagOptParam;
+int PS4_SYSV_ABI sceKernelCreateEventFlag(u64* ef, const char* pName, u32 attr, u64 initPattern,
+                                          const OrbisKernelEventFlagOptParam* pOptParam);
 int PS4_SYSV_ABI sceKernelOpenEventFlag(u64* ef, const char* pName);
 int PS4_SYSV_ABI sceKernelCloseEventFlag(u64 ef);
+int PS4_SYSV_ABI sceKernelClearEventFlag(u64 ef, u64 bitPattern);
+int PS4_SYSV_ABI sceKernelSetEventFlag(u64 ef, u64 bitPattern);
 int PS4_SYSV_ABI sceKernelPollEventFlag(u64 ef, u64 bitPattern, u32 waitMode, u64* pResultPat);
 
 void RegisterBarrier(Core::Loader::SymbolsResolver* sym);

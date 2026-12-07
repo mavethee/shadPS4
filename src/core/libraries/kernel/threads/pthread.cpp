@@ -37,9 +37,6 @@ void* PS4_SYSV_ABI _runOnAnotherStack(void* arg, void* func, void* stackb) {
 
 namespace Libraries::Kernel {
 
-extern PthreadAttr PthreadAttrDefault;
-extern std::array<Sigaction, 128> PosixActions;
-
 void _thread_cleanupspecific();
 
 using ThreadDtor = void PS4_SYSV_ABI (*)();
@@ -69,21 +66,22 @@ static void ExitThread() {
      * reference count to allow it to be garbage collected.
      */
     curthread->refcount--;
+    auto host_ctx = curthread->GetHostContextShared();
     thread_state->TryCollect(curthread); /* thread lock released */
 
-    Core::NativeThread native_thr = *curthread->GetHostContext()->native_thr;
+    Core::NativeThread native_thr = *host_ctx->native_thr;
 
     /*
      * Kernel will do wakeup at the address, so joiner thread
      * will be resumed if it is sleeping at the address.
      */
     {
-        auto* host_ctx = curthread->GetHostContext();
         std::scoped_lock wait_lock{host_ctx->join_wait_mutex};
         curthread->tid.store(TidTerminated, std::memory_order_release);
+        curthread->tid.notify_all();
         host_ctx->join_wait_cv.notify_all();
     }
-    curthread->tid.notify_all();
+    host_ctx.reset();
 
     native_thr.Exit();
     UNREACHABLE();
@@ -175,7 +173,8 @@ static int JoinThread(PthreadT pthread, void** thread_return, const OrbisKernelT
     curthread->CancelPoint() = true;
     PthreadTestCancel();
 
-    std::unique_lock wait_lock{pthread->GetHostContext()->join_wait_mutex};
+    auto target_ctx = pthread->GetHostContextShared();
+    std::unique_lock wait_lock{target_ctx->join_wait_mutex};
     const auto finished_or_cancelled = [&] {
         return pthread->tid.load(std::memory_order_acquire) == TidTerminated ||
                curthread->ShouldCancel();
@@ -183,12 +182,13 @@ static int JoinThread(PthreadT pthread, void** thread_return, const OrbisKernelT
     while (pthread->tid.load(std::memory_order_acquire) != TidTerminated) {
         if (curthread->ShouldCancel()) {
             wait_lock.unlock();
+            target_ctx.reset();
             PthreadTestCancel();
         }
         if (abstime == nullptr) {
-            pthread->GetHostContext()->join_wait_cv.wait(wait_lock, finished_or_cancelled);
-        } else if (!pthread->GetHostContext()->join_wait_cv.wait_until(
-                       wait_lock, abstime->TimePoint(), finished_or_cancelled)) {
+            target_ctx->join_wait_cv.wait(wait_lock, finished_or_cancelled);
+        } else if (!target_ctx->join_wait_cv.wait_until(wait_lock, abstime->TimePoint(),
+                                                        finished_or_cancelled)) {
             ret = POSIX_ETIMEDOUT;
             break;
         }
@@ -309,7 +309,7 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
     }
 
     if (attr == nullptr || *attr == nullptr) {
-        new_thread->attr = PthreadAttrDefault;
+        new_thread->attr = DefaultPthreadAttr();
     } else {
         new_thread->attr = *(*attr);
         new_thread->attr.cpusetsize = 0;
@@ -1062,7 +1062,10 @@ bool Pthread::DispatchSignal(s32 sig, Siginfo* info, Ucontext* context) {
     }
 
     // the handler is allowed to change the installed action so a copy is needed
-    const auto action = PosixActions[sig - 1];
+    auto* host_ctx = GetHostContext();
+    auto& proc = (host_ctx != nullptr && host_ctx->owner_proc != nullptr) ? *host_ctx->owner_proc
+                                                                          : Core::CurProc();
+    const auto action = proc.posix_actions[sig - 1];
 
     auto handler = action.__sigaction_handler.handler;
 
@@ -1091,7 +1094,7 @@ bool Pthread::DispatchSignal(s32 sig, Siginfo* info, Ucontext* context) {
     SetGuestSigmask(new_mask);
 
     if (action.sa_flags & POSIX_SA_RESETHAND) {
-        PosixActions[sig - 1] = {};
+        proc.posix_actions[sig - 1] = {};
     }
 
     WrapperArgs arg{this, &action, sig, info, context};

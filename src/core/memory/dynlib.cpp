@@ -370,7 +370,8 @@ std::filesystem::path DynlibsInfo::ResolveModulePath(const std::filesystem::path
             return sys_candidate;
         }
         if (is_system_proc &&
-            (path == "libSceNpCommon.prx" || path == "libSceNpManager.prx" ||
+            (path == "libSceAppInstUtil.prx" || path == "libSceRegMgr.prx" ||
+             path == "libSceNpCommon.prx" || path == "libSceNpManager.prx" ||
              path == "libSceUserService.prx" || path == "libSceLoginMgrServer.prx")) {
             auto sprx_candidate = sys_candidate;
             sprx_candidate.replace_extension(".sprx");
@@ -1491,6 +1492,12 @@ bool DynlibsInfo::ShouldSkipHleSymbol(std::string_view module) const {
     if (module == "libSceLoginMgrServer") {
         return std::filesystem::exists(sys_dir / "libSceLoginMgrServer.sprx");
     }
+    if (module == "libSceAppInstUtil") {
+        return std::filesystem::exists(sys_dir / "libSceAppInstUtil.sprx");
+    }
+    if (module == "libSceRegMgr") {
+        return std::filesystem::exists(sys_dir / "libSceRegMgr.sprx");
+    }
     return false;
 }
 
@@ -1701,6 +1708,10 @@ void* DynlibsInfo::AllocateTls(bool is_primary) {
             addr_out = heap_api->heap_malloc(total_tls_size);
         } else {
             addr_out = std::malloc(total_tls_size);
+            if (addr_out != nullptr) {
+                std::scoped_lock lk{tls_alloc_mutex};
+                host_tls_allocs.insert(addr_out);
+            }
         }
     }
     return addr_out;
@@ -1709,6 +1720,13 @@ void* DynlibsInfo::AllocateTls(bool is_primary) {
 void DynlibsInfo::FreeTls(void* pointer) {
     if (!pointer || pointer == primary_tls_base) {
         return;
+    }
+    {
+        std::scoped_lock lk{tls_alloc_mutex};
+        if (host_tls_allocs.erase(pointer) > 0) {
+            std::free(pointer);
+            return;
+        }
     }
     if (heap_api && heap_api->heap_free) {
         heap_api->heap_free(pointer);
@@ -1743,6 +1761,8 @@ void* DynlibsInfo::TlsGetAddr(u64 module_index, u64 offset) {
         delete[] dtv_table;
 
         tcb->tcb_dtv = new_dtv_table;
+        // Refresh the platform TCB shadow (macOS LDT) so %fs:0x8 does not point at freed DTV.
+        SetTcbBase(tcb);
         dtv_table = new_dtv_table;
     }
 
@@ -1760,6 +1780,10 @@ void* DynlibsInfo::TlsGetAddr(u64 module_index, u64 offset) {
             dest = reinterpret_cast<u8*>(heap_api->heap_malloc(alloc_size));
         } else {
             dest = reinterpret_cast<u8*>(std::malloc(alloc_size));
+            if (dest != nullptr) {
+                std::scoped_lock lk{tls_alloc_mutex};
+                host_tls_allocs.insert(dest);
+            }
         }
         const u32 init_image_size = module->tls.init_image_size;
         if (init_image_size > 0 && module->tls.image_virtual_addr != 0) {

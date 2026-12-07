@@ -275,6 +275,32 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
             if (thread && thread->DispatchSignal(NativeToOrbisSignal(sig), info_p, context_p)) {
                 return;
             }
+            const auto& mc = context.uc_mcontext;
+            LOG_CRITICAL(Core,
+                         "Fault regs: rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rbx={:#x} rcx={:#x} "
+                         "rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r12={:#x} r13={:#x} "
+                         "r14={:#x} r15={:#x}",
+                         mc.mc_rip, mc.mc_rsp, mc.mc_rbp, mc.mc_rax, mc.mc_rbx, mc.mc_rcx,
+                         mc.mc_rdx, mc.mc_rsi, mc.mc_rdi, mc.mc_r8, mc.mc_r9, mc.mc_r12, mc.mc_r13,
+                         mc.mc_r14, mc.mc_r15);
+            if (thread != nullptr && thread->attr.stackaddr_attr != nullptr &&
+                thread->attr.stacksize_attr != 0) {
+                const uintptr_t stack_addr =
+                    reinterpret_cast<uintptr_t>(thread->attr.stackaddr_attr);
+                const uintptr_t stack_low = True(thread->attr.flags & PthreadAttrFlags::StackUser)
+                                                ? stack_addr
+                                                : (stack_addr >= 128_KB ? stack_addr - 128_KB : 0);
+                const uintptr_t stack_top = stack_addr + thread->attr.stacksize_attr;
+                LOG_CRITICAL(Core, "Fault thread stack: [{:#x}..{:#x}] (base={:#x}, size={:#x})",
+                             stack_low, stack_top, stack_addr, thread->attr.stacksize_attr);
+                if (mc.mc_rsp >= stack_low && mc.mc_rsp + 64 <= stack_top && (mc.mc_rsp & 7) == 0) {
+                    const auto* sp = reinterpret_cast<const u64*>(mc.mc_rsp);
+                    LOG_CRITICAL(Core,
+                                 "Fault stack[0..7]: {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} "
+                                 "{:#x}",
+                                 sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], sp[6], sp[7]);
+                }
+            }
             UNREACHABLE_MSG("Unhandled access violation at code address {}: {} address {}",
                             fmt::ptr(code_address),
                             is_write  ? "Write to"
