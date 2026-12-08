@@ -8,11 +8,15 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <stack>
 #include <unordered_map>
+#include <vector>
 #include "common/singleton.h"
 #include "common/slab_heap.h"
 #include "common/types.h"
+
+namespace Core {
+struct Proc;
+}
 
 namespace Libraries::Kernel {
 
@@ -24,6 +28,7 @@ struct Stack {
     size_t stacksize; /* Stack size (rounded up). */
     size_t guardsize; /* Guard size. */
     void* stackaddr;  /* Stack address. */
+    s32 owner_pid;
 };
 
 struct ThreadState {
@@ -39,6 +44,8 @@ struct ThreadState {
 
     void Collect(Pthread* curthread);
 
+    void CollectForProcess(Core::Proc* proc);
+
     void TryCollect(Pthread* thread);
 
     Pthread* Alloc(Pthread* curthread);
@@ -53,7 +60,9 @@ struct ThreadState {
 
     int CreateStack(PthreadAttr* attr);
 
-    void FreeStack(PthreadAttr* attr);
+    void FreeStack(PthreadAttr* attr, s32 owner_pid = 0);
+
+    void PurgeStacksForPidLocked(s32 pid);
 
     void Link(Pthread* curthread, Pthread* thread) {
         {
@@ -102,7 +111,7 @@ struct ThreadState {
     std::mutex thread_list_lock;
     std::atomic<s32> total_threads{};
     std::atomic<s32> active_threads{};
-    std::stack<Stack*> dstackq;
+    std::vector<Stack*> dstackq;
     std::list<Stack*> mstackq;
     VAddr last_stack = 0;
 };

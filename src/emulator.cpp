@@ -80,6 +80,25 @@ namespace Core {
 
 std::mutex exit_mutex{};
 
+static std::string BuildWindowTitle(std::string_view id, std::string_view title,
+                                    std::string_view app_version) {
+    const std::string game_title = fmt::format("{} - {} <{}>", id, title, app_version);
+    const std::string remote_url(Common::g_scm_remote_url);
+    const std::string remote_host = Common::GetRemoteNameFromLink();
+    if (Common::g_is_release) {
+        if (remote_host == "shadps4-emu" || remote_url.empty()) {
+            return fmt::format("shadPS4 v{} | {}", Common::g_version, game_title);
+        }
+        return fmt::format("shadPS4 {}/v{} | {}", remote_host, Common::g_version, game_title);
+    }
+    if (remote_host == "shadps4-emu" || remote_url.empty()) {
+        return fmt::format("shadPS4 v{} {} {} | {}", Common::g_version, Common::g_scm_branch,
+                           Common::g_scm_desc, game_title);
+    }
+    return fmt::format("shadPS4 v{} {}/{} {} | {}", Common::g_version, remote_host,
+                       Common::g_scm_branch, Common::g_scm_desc, game_title);
+}
+
 Emulator::Emulator() {
     // Initialize NT API functions, set high priority and disable WER
 #ifdef _WIN32
@@ -1495,31 +1514,19 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     game_info.trophy_index_map =
         ExtractTrophies("/app0/sce_sys/npbind.dat", "/app0/sce_sys/trophy");
 
-    std::string game_title = fmt::format("{} - {} <{}>", id, title, app_version);
-    std::string window_title = "";
-    std::string remote_url(Common::g_scm_remote_url);
-    std::string remote_host = Common::GetRemoteNameFromLink();
-    if (Common::g_is_release) {
-        if (remote_host == "shadps4-emu" || remote_url.length() == 0) {
-            window_title = fmt::format("shadPS4 v{} | {}", Common::g_version, game_title);
-        } else {
-            window_title =
-                fmt::format("shadPS4 {}/v{} | {}", remote_host, Common::g_version, game_title);
-        }
-    } else {
-        if (remote_host == "shadps4-emu" || remote_url.length() == 0) {
-            window_title = fmt::format("shadPS4 v{} {} {} | {}", Common::g_version,
-                                       Common::g_scm_branch, Common::g_scm_desc, game_title);
-        } else {
-            window_title = fmt::format("shadPS4 v{} {}/{} {} | {}", Common::g_version, remote_host,
-                                       Common::g_scm_branch, Common::g_scm_desc, game_title);
-        }
-    }
+    const std::string window_title = BuildWindowTitle(id, title, app_version);
     window = std::make_unique<Frontend::WindowSDL>(EmulatorSettings.GetWindowWidth(),
                                                    EmulatorSettings.GetWindowHeight(), controllers,
                                                    window_title);
 
     g_window = window.get();
+    Libraries::Kernel::RegisterWindowTitleUpdater([]() {
+        if (g_window == nullptr) {
+            return;
+        }
+        const auto& info = Common::ElfInfo::Instance();
+        g_window->SetTitle(BuildWindowTitle(info.GameSerial(), info.Title(), info.AppVer()));
+    });
 
     if (auto icon = mnt->ReadFile("/app0/sce_sys/icon0.png")) {
         window->SetIcon(*icon);
@@ -1745,10 +1752,10 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 
     if (is_system_elf) {
         u64 boot_status_ef = 0;
-        // Include SCE_BOOT_STAT_GLS (0x800) so SceShellCore ChangeRunLevel(100) does not wait 10s
-        // for SceSysCore before unblocking BGFT download workers.
+        // Include SCE_BOOT_STAT_GLS (0x800) and SCE_BOOT_STAT_AV_CAPTURE (0x1000) so SceShellCore
+        // and SceShellUI do not block for 10-30s timeouts waiting on unbooted services.
         const s32 ret = Libraries::Kernel::sceKernelCreateEventFlag(
-            &boot_status_ef, "SceBootStatusFlags", 0x120, 0x804, nullptr);
+            &boot_status_ef, "SceBootStatusFlags", 0x120, 0x1804, nullptr);
         if (ret != 0) {
             LOG_ERROR(Kernel, "Failed to create SceBootStatusFlags event flag: {:#x}",
                       static_cast<u32>(ret));

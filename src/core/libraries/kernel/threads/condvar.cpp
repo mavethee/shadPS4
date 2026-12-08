@@ -148,7 +148,8 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
     for (;;) {
         curthread->CancelPoint() = true;
         curthread->ClearWake();
-        const bool cancel_pending = curthread->ShouldCancel();
+        const bool terminating = IsCurrentProcessTerminating();
+        const bool cancel_pending = curthread->ShouldCancel() || terminating;
         SleepqUnlock(this);
 
         if (cancel_pending) {
@@ -174,7 +175,7 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
         if (curthread->Wchan() == nullptr) {
             error = 0;
             break;
-        } else if (curthread->ShouldCancel()) {
+        } else if (curthread->ShouldCancel() || IsCurrentProcessTerminating()) {
             if (SleepQueue* sq = SleepqLookup(this); sq != nullptr) {
                 has_user_waiters = SleepqRemove(sq, curthread);
             } else {
@@ -183,8 +184,11 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
             }
             SleepqUnlock(this);
             curthread->mutex_obj = nullptr;
-            mp->CvLock(recurse);
             curthread->CancelPoint() = false;
+            if (IsCurrentProcessTerminating()) {
+                posix_pthread_exit(reinterpret_cast<void*>(1));
+            }
+            mp->CvLock(recurse);
             PthreadTestCancel();
             return 0;
         } else if (error == POSIX_ETIMEDOUT) {

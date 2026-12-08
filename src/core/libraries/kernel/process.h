@@ -3,14 +3,18 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
 #include "common/types.h"
 
-namespace Core::Loader {
+namespace Core {
+struct Proc;
+namespace Loader {
 class SymbolsResolver;
 }
+} // namespace Core
 
 namespace Libraries::Kernel {
 
@@ -36,7 +40,7 @@ s32 PS4_SYSV_ABI sceKernelSwitchToNeoMode(u32 flags);
 
 s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver);
 
-s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersionByPid(s32 pid, u64* ver);
+s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersionByPid(s32 pid, s32* ver);
 
 s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersionByPath(const char* path, s32* ver);
 
@@ -60,6 +64,16 @@ s32 PS4_SYSV_ABI exit(s32 status);
 s32 SpawnGuestProcess(const std::string& guest_path, const std::vector<std::string>& args,
                       s32 app_id, s32 process_type, s32* out_pid,
                       std::string_view sandbox_root = {});
+
+void SetApplicationFocusAppId(s32 app_id);
+s32 GetApplicationFocusAppId();
+void SetControllerFocusAppId(s32 app_id);
+s32 GetControllerFocusAppId();
+void SetApplicationNeoMode(bool enabled);
+void RegisterWindowTitleUpdater(std::function<void()> callback);
+void OnProcessExit(s32 pid, s32 app_id);
+void FinalizeExitedChildProcess(Core::Proc& proc);
+void TerminateChildProcess(Core::Proc& proc, s32 exit_code = -9);
 
 void RegisterProcess(Core::Loader::SymbolsResolver* sym);
 

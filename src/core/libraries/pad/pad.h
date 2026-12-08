@@ -338,7 +338,7 @@ int PS4_SYSV_ABI scePadSetButtonRemappingInfo();
 int PS4_SYSV_ABI scePadSetConnection();
 int PS4_SYSV_ABI scePadSetExtensionReport();
 int PS4_SYSV_ABI scePadSetFeatureReport();
-int PS4_SYSV_ABI scePadSetForceIntercepted();
+int PS4_SYSV_ABI scePadSetForceIntercepted(bool intercepted);
 int PS4_SYSV_ABI scePadSetLightBar(s32 handle, const OrbisPadLightBarParam* pParam);
 int PS4_SYSV_ABI scePadSetLightBarBaseBrightness();
 int PS4_SYSV_ABI scePadSetLightBarBlinking();
@@ -346,7 +346,7 @@ int PS4_SYSV_ABI scePadSetLightBarForTracker(s32 handle, const OrbisPadLightBarP
 int PS4_SYSV_ABI scePadSetLoginUserNumber();
 int PS4_SYSV_ABI scePadSetMotionSensorState(s32 handle, bool bEnable);
 int PS4_SYSV_ABI scePadSetProcessFocus();
-int PS4_SYSV_ABI scePadSetProcessPrivilege();
+int PS4_SYSV_ABI scePadSetProcessPrivilege(bool privilege);
 int PS4_SYSV_ABI scePadSetProcessPrivilegeOfButtonRemapping();
 int PS4_SYSV_ABI scePadSetShareButtonMaskForRemotePlay();
 int PS4_SYSV_ABI scePadSetTiltCorrectionState(s32 handle, bool bEnable);
@@ -370,5 +370,6 @@ int PS4_SYSV_ABI scePadIsChargingCableConnected();
 int PS4_SYSV_ABI Func_89C9237E393DA243();
 int PS4_SYSV_ABI Func_EF103E845B6F0420();
 
+void CleanupProcessPad(s32 pid);
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
 } // namespace Libraries::Pad

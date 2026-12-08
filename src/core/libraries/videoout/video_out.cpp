@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <fmt/format.h>
 #include "common/assert.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
+#include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/system/userservice.h"
 #include "core/libraries/videoout/driver.h"
@@ -65,7 +67,10 @@ s32 PS4_SYSV_ABI sceVideoOutAddFlipEvent(Kernel::OrbisKernelEqueue eq, s32 handl
     event.data = port;
     equeue->AddEvent(event);
 
-    port->flip_events.push_back(eq);
+    {
+        std::unique_lock lock{port->port_mutex};
+        port->flip_events.push_back(eq);
+    }
     return ORBIS_OK;
 }
 
@@ -81,7 +86,10 @@ s32 PS4_SYSV_ABI sceVideoOutDeleteFlipEvent(Kernel::OrbisKernelEqueue eq, s32 ha
     }
     equeue->RemoveEvent(MakeVideoOutEventIdent(OrbisVideoOutInternalEventId::Flip, handle),
                         Kernel::OrbisKernelEvent::Filter::VideoOut);
-    std::erase(port->flip_events, eq);
+    {
+        std::unique_lock lock{port->port_mutex};
+        std::erase(port->flip_events, eq);
+    }
     return ORBIS_OK;
 }
 
@@ -200,13 +208,20 @@ s32 PS4_SYSV_ABI sceVideoOutRegisterBuffers(s32 handle, s32 startIndex, void* co
 
 s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
     LOG_TRACE(Lib_VideoOut, "called");
-    driver->GetPort(handle)->flip_rate = rate;
+    auto* port = driver->GetPort(handle);
+    if (!port) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
+    port->flip_rate = rate;
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceVideoOutIsFlipPending(s32 handle) {
     LOG_TRACE(Lib_VideoOut, "called");
     auto* port = driver->GetPort(handle);
+    if (!port) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
     std::unique_lock lock{port->port_mutex};
     s32 pending = port->flip_status.flip_pending_num;
     return pending;
@@ -477,8 +492,10 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
 
     std::unique_lock lock{port->vo_mutex};
     const auto prev_counter = port->vblank_status.count;
-    port->vblank_cv.wait(lock, [&]() { return prev_counter != port->vblank_status.count; });
-    return ORBIS_OK;
+    Kernel::ScopedSafeSuspend safe_suspend;
+    port->vblank_cv.wait(
+        lock, [&]() { return prev_counter != port->vblank_status.count || !port->is_open; });
+    return port->is_open ? ORBIS_OK : ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
 }
 
 s32 PS4_SYSV_ABI sceVideoOutColorSettingsSetGamma(SceVideoOutColorSettings* settings, float gamma) {
@@ -595,6 +612,8 @@ struct CompositorSlotEntry {
 std::mutex g_compositor_vo_mutex;
 std::array<CompositorSlotEntry, MaxDisplayBufferGroups> g_compositor_slots{};
 u32 g_compositor_next_slot = 0;
+s32 g_compositor_handle = -1;
+std::atomic<bool> g_compositor_visible{true};
 
 bool SameAttribute(const BufferAttribute& a, const BufferAttribute& b) {
     return a.pixel_format == b.pixel_format && a.tiling_mode == b.tiling_mode &&
@@ -605,9 +624,9 @@ bool SameAttribute(const BufferAttribute& a, const BufferAttribute& b) {
 } // namespace
 
 void EnsureCompositorPortOpen() {
-    auto* port = driver->GetPort(1);
-    if (port != nullptr && !port->is_open) {
-        driver->Open(nullptr);
+    auto* port = g_compositor_handle > 0 ? driver->GetPort(g_compositor_handle) : nullptr;
+    if (port == nullptr || !port->is_open) {
+        g_compositor_handle = driver->Open(nullptr, /*is_compositor=*/true);
     }
 }
 
@@ -616,7 +635,7 @@ void SubmitCompositorFlip(VAddr address, const BufferAttribute& attribute, s64 f
         return;
     }
     EnsureCompositorPortOpen();
-    auto* port = driver->GetPort(1);
+    auto* port = driver->GetPort(g_compositor_handle);
     if (port == nullptr || !port->is_open) {
         return;
     }
@@ -661,6 +680,20 @@ void SubmitCompositorFlip(VAddr address, const BufferAttribute& attribute, s64 f
         }
     }
     driver->SubmitFlip(port, slot_to_flip, flip_arg);
+}
+
+void SetCompositorVisible(bool visible) {
+    g_compositor_visible.store(visible, std::memory_order_relaxed);
+}
+
+bool IsCompositorVisible() {
+    return g_compositor_visible.load(std::memory_order_relaxed);
+}
+
+void CleanupProcessVideoOut(s32 pid) {
+    if (driver != nullptr) {
+        driver->CloseProcessPorts(pid);
+    }
 }
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {

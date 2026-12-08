@@ -8,6 +8,7 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/threads/sleepq.h"
 #include "core/libraries/kernel/threads/thread_state.h"
+#include "core/memory/dynlib.h"
 #include "core/memory/kernel.h"
 #include "core/tls.h"
 
@@ -79,6 +80,49 @@ void ThreadState::Collect(Pthread* curthread) {
         }
     }
     for (Pthread* td : work_list) {
+        s32 td_pid = 0;
+        if (auto td_ctx = GetHostContextShared(td)) {
+            td_pid = td_ctx->owner_proc ? td_ctx->owner_proc->pid : 0;
+            {
+                std::scoped_lock wait_lock{td_ctx->join_wait_mutex};
+            }
+            if (td_ctx->native_thr) {
+                td_ctx->native_thr->Join();
+            }
+        }
+        {
+            std::scoped_lock lk{thread_list_lock};
+            FreeStack(&td->attr, td_pid);
+        }
+        Free(curthread, td);
+    }
+}
+
+void ThreadState::CollectForProcess(Core::Proc* proc) {
+    if (proc == nullptr) {
+        return;
+    }
+    boost::container::small_vector<Pthread*, 8> work_list;
+    {
+        std::scoped_lock lk{thread_list_lock};
+        for (auto it = gc_list.begin(); it != gc_list.end();) {
+            Pthread* td = *it;
+            if (td->tid.load(std::memory_order_acquire) != TidTerminated) {
+                ++it;
+                continue;
+            }
+            auto* td_ctx = td->GetHostContext();
+            if (td_ctx == nullptr ||
+                (td_ctx->owner_proc != proc && td_ctx->tls_dl != &proc->p_dynlib)) {
+                ++it;
+                continue;
+            }
+            work_list.push_back(td);
+            it = gc_list.erase(it);
+            gc_count.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    for (Pthread* td : work_list) {
         if (auto td_ctx = GetHostContextShared(td)) {
             {
                 std::scoped_lock wait_lock{td_ctx->join_wait_mutex};
@@ -89,9 +133,13 @@ void ThreadState::Collect(Pthread* curthread) {
         }
         {
             std::scoped_lock lk{thread_list_lock};
-            FreeStack(&td->attr);
+            FreeStack(&td->attr, proc->pid);
         }
-        Free(curthread, td);
+        Free(g_curthread, td);
+    }
+    {
+        std::scoped_lock lk{thread_list_lock};
+        PurgeStacksForPidLocked(proc->pid);
     }
 }
 

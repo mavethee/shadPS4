@@ -144,6 +144,10 @@ bool ConsumeVirtualPkgVerifyAllowance() {
     return true;
 }
 
+void ClearVirtualPkgVerifyAllowance() {
+    t_virtual_pkg_verify_budget = 0;
+}
+
 std::vector<u8> BuildVirtualPpbmData(u64 total_size) {
     constexpr size_t kPpbmSize = 0x200;
     constexpr size_t kBitmapOffset = 0x100;
@@ -1269,6 +1273,8 @@ int HandleTable::CreateHandle() {
 
     auto* file = new File{};
     file->is_opened = false;
+    const auto* cur_proc = Core::TryCurProc();
+    file->owner_pid = cur_proc ? cur_proc->pid : 0;
 
     int existingFilesNum = m_files.size();
 
@@ -1443,6 +1449,20 @@ std::vector<int> HandleTable::GetSocketHandles() {
         const auto* file = m_files.at(index);
         if (file && file->type == Core::FileSys::FileType::Socket) {
             handles.push_back(index);
+        }
+    }
+    return handles;
+}
+
+std::vector<int> HandleTable::GetHandlesByPid(s32 pid) {
+    std::scoped_lock lock{m_mutex};
+    std::vector<int> handles;
+    if (pid == 0) {
+        return handles;
+    }
+    for (size_t i = 3; i < m_files.size(); ++i) {
+        if (m_files[i] != nullptr && m_files[i]->owner_pid == pid) {
+            handles.push_back(static_cast<int>(i));
         }
     }
     return handles;

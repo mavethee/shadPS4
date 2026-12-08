@@ -580,6 +580,7 @@ s32 PS4_SYSV_ABI ipmimgr_call(u32 op, u32 kid, s32* out_ret, void* args, u64 arg
                     return SetPosixErr(POSIX_EAGAIN);
                 }
             } else {
+                ScopedSafeSuspend safe_suspend;
                 srv->cv.wait(slk, [&] { return srv->shutdown || !srv->pending_packets.empty(); });
                 if (srv->shutdown && srv->pending_packets.empty()) {
                     *out_ret = ORBIS_KERNEL_ERROR_EINTR;
@@ -722,6 +723,10 @@ s32 PS4_SYSV_ABI ipmimgr_call(u32 op, u32 kid, s32* out_ret, void* args, u64 arg
             }
             cli = cit->second;
             auto find_target = [&]() -> bool {
+                if (const auto* cur_proc = Core::TryCurProc();
+                    cur_proc != nullptr && cur_proc->terminating.load(std::memory_order_acquire)) {
+                    return true;
+                }
                 if (const auto sit = g_servers_by_name.find(cli->service_name);
                     sit != g_servers_by_name.end()) {
                     srv = sit->second;
@@ -735,6 +740,7 @@ s32 PS4_SYSV_ABI ipmimgr_call(u32 op, u32 kid, s32* out_ret, void* args, u64 arg
                 return false;
             };
             if (!find_target()) {
+                ScopedSafeSuspend safe_suspend;
                 if (req->timeout_us == nullptr) {
                     g_ipmi_server_reg_cv.wait(lk, find_target);
                 } else if (*req->timeout_us > 0) {
@@ -810,6 +816,7 @@ s32 PS4_SYSV_ABI ipmimgr_call(u32 op, u32 kid, s32* out_ret, void* args, u64 arg
             srv->cv.notify_one();
             {
                 std::unique_lock plk{pending->mutex};
+                ScopedSafeSuspend safe_suspend;
                 pending->cv.wait(plk, [&] { return pending->completed; });
             }
             if (pending->status != 0 || !pending->session) {
@@ -944,6 +951,7 @@ s32 PS4_SYSV_ABI ipmimgr_call(u32 op, u32 kid, s32* out_ret, void* args, u64 arg
             srv->cv.notify_one();
             {
                 std::unique_lock slk{sync->mutex};
+                ScopedSafeSuspend safe_suspend;
                 sync->cv.wait(slk, [&] { return sync->completed; });
             }
             if (req->out_buf != nullptr) {
@@ -1310,10 +1318,13 @@ s32 PS4_SYSV_ABI ipmimgr_call(u32 op, u32 kid, s32* out_ret, void* args, u64 arg
         };
         std::unique_lock clk{cli->mutex};
         auto ready = [&] { return !cli->connected || evf_matched(cli->event_flags[req->index]); };
-        if (req->timeout_us != nullptr) {
-            cli->ev_cv.wait_for(clk, std::chrono::microseconds(*req->timeout_us), ready);
-        } else {
-            cli->ev_cv.wait(clk, ready);
+        {
+            ScopedSafeSuspend safe_suspend;
+            if (req->timeout_us != nullptr) {
+                cli->ev_cv.wait_for(clk, std::chrono::microseconds(*req->timeout_us), ready);
+            } else {
+                cli->ev_cv.wait(clk, ready);
+            }
         }
         const u64 cur = cli->event_flags[req->index];
         if (req->out_bits != nullptr) {
@@ -1358,6 +1369,7 @@ s32 PS4_SYSV_ABI ipmimgr_call(u32 op, u32 kid, s32* out_ret, void* args, u64 arg
             auto has_msg_or_disconnected = [&] {
                 return !cli->connected || find_msg() != cli->msg_queue.end();
             };
+            ScopedSafeSuspend safe_suspend;
             if (timeout_us != nullptr) {
                 cli->ev_cv.wait_for(clk, std::chrono::microseconds(*timeout_us),
                                     has_msg_or_disconnected);
@@ -1628,6 +1640,7 @@ void CleanupProcessIpmi(s32 pid) {
         g_mbus_event_observers.erase(pid);
         g_mbus_scratch_event_masks.erase(pid);
     }
+    g_ipmi_server_reg_cv.notify_all();
 }
 
 void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
@@ -1705,6 +1718,9 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
                 if (spawn_ret != ORBIS_OK) {
                     return SetOpRet(out_op_ret, spawn_ret);
                 }
+                if (auto child = Core::FindProc(child_pid)) {
+                    child->is_primary_process = false;
+                }
                 WriteOut(out_buf, 0, child_pid);
                 return SetOpRet(out_op_ret, ORBIS_OK);
             }
@@ -1722,8 +1738,7 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
                     return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_ESRCH);
                 }
                 if (proc->pid != Core::PrimaryProc().pid) {
-                    Core::MarkProcExited(proc->pid, -9);
-                    CleanupProcessIpmi(proc->pid);
+                    TerminateChildProcess(*proc, -9);
                 }
                 return SetOpRet(out_op_ret, ORBIS_OK);
             }
@@ -1781,7 +1796,11 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
             case 0xaa110012: { // sceApplicationIsPrimaryProcess
                 s32 pid = Core::CurProc().pid;
                 ReadIn(in_data, 0, pid);
-                const u32 is_primary = (pid == Core::PrimaryProc().pid) ? 1U : 0U;
+                const auto proc = Core::FindProc(pid);
+                if (!proc || proc->exited) {
+                    return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_ESRCH);
+                }
+                const u32 is_primary = proc->is_primary_process ? 1U : 0U;
                 WriteOut(out_buf, 0, is_primary);
                 return SetOpRet(out_op_ret, ORBIS_OK);
             }
@@ -1789,6 +1808,52 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
             case 0xaa110015: // sceApplicationNotifyVshMainOnStandby
             case 0xaa110023: // sceApplicationNotifyPhase
                 return SetOpRet(out_op_ret, ORBIS_OK);
+            case 0xaa11001c: { // sceApplicationGetProcs
+                s32 app_id = 0;
+                if (!ReadIn(in_data, 0, app_id)) {
+                    return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_EINVAL);
+                }
+                struct SysCoreProcEntry {
+                    s32 local_pid;
+                    s32 pid;
+                };
+                struct SysCoreProcs {
+                    u32 count;
+                    std::array<SysCoreProcEntry, 16> entries;
+                } procs{};
+                static_assert(sizeof(procs) == 0x84);
+                bool found_app = false;
+                for (const auto& proc : Core::ListProcs()) {
+                    if (!proc || proc->exited || proc->app_id != app_id) {
+                        continue;
+                    }
+                    found_app = true;
+                    if (procs.count < procs.entries.size()) {
+                        procs.entries[procs.count++] = SysCoreProcEntry{proc->pid, proc->pid};
+                    }
+                }
+                if (!found_app) {
+                    return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_ESRCH);
+                }
+                return SetOpRet(out_op_ret,
+                                WriteOut(out_buf, 0, procs) ? ORBIS_OK : ORBIS_KERNEL_ERROR_EINVAL);
+            }
+            case 0xaa11001f: { // sceApplicationSwitchToBaseMode
+                SetApplicationNeoMode(false);
+                return SetOpRet(out_op_ret, ORBIS_OK);
+            }
+            case 0xaa110020: { // sceApplicationSwitchToNeoMode / sceApplicationSwitchToNeoMode2
+                u32 flags = 0;
+                ReadIn(in_data, 0, flags);
+                return SetOpRet(out_op_ret, sceKernelSwitchToNeoMode(flags));
+            }
+            case 0xaa110022: { // sceApplicationSetMemoryPstate
+                s32 pstate = 0;
+                if (!ReadIn(in_data, 0, pstate)) {
+                    return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_EINVAL);
+                }
+                return SetOpRet(out_op_ret, ORBIS_OK);
+            }
             default:
                 LOG_WARNING(Lib_Kernel, "IPMI SceSysCoreApp unhandled method={:#x} (in={}, out={})",
                             method_id, in_data.size(), out_buf.size());
@@ -1904,6 +1969,10 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
                 if (spawn_ret != ORBIS_OK) {
                     return SetOpRet(out_op_ret, spawn_ret);
                 }
+                if (hdr.mode == 0 || hdr.mode == 1 || hdr.mode == 5) {
+                    SetApplicationFocusAppId(spawn_app_id);
+                    SetControllerFocusAppId(spawn_app_id);
+                }
                 WriteOut(out_buf, 0, spawn_app_id);
                 return SetOpRet(out_op_ret, ORBIS_OK);
             }
@@ -1919,32 +1988,61 @@ void RegisterIpmi(Core::Loader::SymbolsResolver* sym) {
                                                 ? ORBIS_OK
                                                 : ORBIS_KERNEL_ERROR_EINVAL);
             }
-            case 0xaa12000a:   // sceApplicationSetApplicationFocus
-            case 0xaa12000b:   // sceApplicationSetControllerFocus
+            case 0xaa12000a: { // sceApplicationSetApplicationFocus
+                s32 app_id = 0;
+                if (!ReadIn(in_data, 0, app_id)) {
+                    return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_EINVAL);
+                }
+                const auto proc = Core::FindProcByAppId(app_id);
+                if (!proc || proc->exited) {
+                    return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_ESRCH);
+                }
+                SetApplicationFocusAppId(app_id);
+                return SetOpRet(out_op_ret, ORBIS_OK);
+            }
+            case 0xaa12000b: { // sceApplicationSetControllerFocus
+                s32 app_id = 0;
+                if (!ReadIn(in_data, 0, app_id)) {
+                    return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_EINVAL);
+                }
+                const auto proc = Core::FindProcByAppId(app_id);
+                if (!proc || proc->exited) {
+                    return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_ESRCH);
+                }
+                SetControllerFocusAppId(app_id);
+                return SetOpRet(out_op_ret, ORBIS_OK);
+            }
             case 0xaa12000e:   // sceApplicationSuspend
             case 0xaa12000f: { // sceApplicationResume
                 s32 app_id = 0;
                 if (!ReadIn(in_data, 0, app_id)) {
                     return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_EINVAL);
                 }
-                return SetOpRet(out_op_ret, Core::FindProcByAppId(app_id)
-                                                ? ORBIS_OK
-                                                : ORBIS_KERNEL_ERROR_ESRCH);
+                const auto proc = Core::FindProcByAppId(app_id);
+                return SetOpRet(out_op_ret,
+                                (proc && !proc->exited) ? ORBIS_OK : ORBIS_KERNEL_ERROR_ESRCH);
             }
-            case 0xaa12000c: { // sceApplicationKill
+            case 0xaa12000c:   // sceApplicationKill
+            case 0xaa12000d: { // sceApplicationBlockingKill2 / sceApplicationBlockingKill3
                 s32 app_id = 0;
                 if (!ReadIn(in_data, 0, app_id)) {
                     return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_EINVAL);
                 }
-                const auto proc = Core::FindProcByAppId(app_id);
-                if (!proc) {
-                    return SetOpRet(out_op_ret, ORBIS_KERNEL_ERROR_ESRCH);
+                bool found = false;
+                for (const auto& proc : Core::ListProcs()) {
+                    if (!proc || proc->app_id != app_id) {
+                        continue;
+                    }
+                    const bool was_exited = proc->exited;
+                    if (!was_exited) {
+                        found = true;
+                    }
+                    if (proc->pid != Core::PrimaryProc().pid &&
+                        (!was_exited || !proc->resources_cleaned.load(std::memory_order_acquire))) {
+                        TerminateChildProcess(*proc, -9);
+                    }
                 }
-                if (proc->pid != Core::PrimaryProc().pid) {
-                    Core::MarkProcExited(proc->pid, -9);
-                    CleanupProcessIpmi(proc->pid);
-                }
-                return SetOpRet(out_op_ret, ORBIS_OK);
+                return SetOpRet(out_op_ret, found ? ORBIS_OK : ORBIS_KERNEL_ERROR_ESRCH);
             }
             case 0xaa120010: { // sceSysCoreGetEventCount
                 const s32 count = 0;

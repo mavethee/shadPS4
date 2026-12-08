@@ -559,14 +559,19 @@ s32 PS4_SYSV_ABI sceCompositorSetCompositeCanvasCommandInC(u8 index, const void*
     if (canvas.Address() != 0) {
         client->active_canvas = canvas;
         client->canvas_updated = true;
+        VideoOut::SetCompositorVisible(true);
     }
     return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceCompositorSetInvisibleCanvasCommand(u8 index) {
+    if (!FindCurrentClient()) {
+        return ORBIS_COMPOSITE_ERROR_NOT_CONNECTED;
+    }
     if (index > 7) {
         return ORBIS_COMPOSITE_ERROR_INVALID_ARG;
     }
+    VideoOut::SetCompositorVisible(false);
     return ORBIS_OK;
 }
 

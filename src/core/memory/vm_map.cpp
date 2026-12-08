@@ -7,6 +7,7 @@
 #include "core/memory/address_space.h"
 #include "core/memory/blockpool.h"
 #include "core/memory/dmem_map.h"
+#include "core/memory/dynlib.h"
 #include "core/memory/vm_map.h"
 #include "core/tls.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -51,7 +52,7 @@ static bool CanMerge(VmMap::Tree::iterator a, VmMap::Tree::iterator b, u32 sdk_v
     if (a->protection != b->protection || a->max_protection != b->max_protection) {
         return false;
     }
-    if (a->inheritance != b->inheritance) {
+    if (a->inheritance != b->inheritance || a->owner_pid != b->owner_pid) {
         return false;
     }
     if (a->wired_count != b->wired_count) {
@@ -116,6 +117,8 @@ VmMap::Tree::iterator VmMap::Insert(Tree::iterator prev, VAddr start, VAddr end,
     entry->inheritance = VmInherit::Copy;
     entry->obj_entry_id = m_obj_entry_count++;
     entry->anon_addr = Core::g_guest_caller_address;
+    const auto* cur_proc = TryCurProc();
+    entry->owner_pid = cur_proc ? cur_proc->pid : 0;
 
     if (!name.empty()) {
         const auto len = std::min(name.size(), sizeof(entry->name) - 1);
@@ -177,8 +180,11 @@ VAddr VmMap::FindUsable(VAddr addr, u64 size) const {
 bool VmMap::CoalescePrev(Tree::iterator prev, VAddr start, VAddr end, MemoryProt prot,
                          MemoryProt max_prot, VmEntryFlags eflags, BudgetPtype budget_ptype,
                          std::shared_ptr<VmObject>& object, u64& offset) {
+    const auto* cur_proc = TryCurProc();
+    const s32 cur_pid = cur_proc ? cur_proc->pid : 0;
     if (prev == m_tree.end() || prev->end != start || prev->eflags != eflags ||
-        prev->wired_count != 0 || prev->budget_ptype != budget_ptype) {
+        prev->wired_count != 0 || prev->budget_ptype != budget_ptype ||
+        prev->owner_pid != cur_pid) {
         return false;
     }
 
@@ -971,6 +977,32 @@ void VmMap::NameRange(VAddr start, VAddr end, std::string_view name) {
             continue;
         }
         ++entry;
+    }
+}
+
+void VmMap::DeleteByPid(s32 pid) {
+    if (pid == 0) {
+        return;
+    }
+    std::scoped_lock lk{lock};
+    VAddr cursor = m_min_offset;
+    for (;;) {
+        auto [it, found] = m_tree.LookupEntry(cursor);
+        if (!found) {
+            ++it;
+        }
+        while (it != m_tree.end() && it->owner_pid != pid) {
+            ++it;
+        }
+        if (it == m_tree.end()) {
+            break;
+        }
+        const VAddr start = it->start;
+        const VAddr end = it->end;
+        cursor = start;
+        if (Delete(start, end) != ORBIS_OK) {
+            cursor = end;
+        }
     }
 }
 

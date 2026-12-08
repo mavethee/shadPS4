@@ -74,8 +74,20 @@ s32 PS4_SYSV_ABI sceKernelEnableDmemAliasing() {
     return ORBIS_OK;
 }
 
+template <typename T>
+static void RedirectVshDirectSearch(T& search_start, T& search_end) {
+    if (Core::PrimaryProc().process_type == ORBIS_KERNEL_PROCESS_TYPE_SYSTEM &&
+        Core::CurProc().process_type != ORBIS_KERNEL_PROCESS_TYPE_BIG_APP &&
+        search_start < Core::DmemManager::VSH_DMEM_BASE) {
+        search_start = static_cast<T>(Core::DmemManager::VSH_DMEM_BASE);
+        search_end =
+            static_cast<T>(Core::DmemManager::VSH_DMEM_BASE + Core::DmemManager::VSH_DMEM_SIZE);
+    }
+}
+
 s32 PS4_SYSV_ABI sceKernelAllocateDirectMemory(PAddr search_start, PAddr search_end, u64 size,
                                                u64 alignment, s32 memory_type, PAddr* out_addr) {
+    RedirectVshDirectSearch(search_start, search_end);
     auto allocate_args = Core::Devices::DmemDevice::AllocateMemoryArgs{
         .search_start = search_start,
         .search_end = search_end,
@@ -144,6 +156,7 @@ s32 PS4_SYSV_ABI sceKernelProtectDirectMemoryForPID(PAddr start, u64 size, s32 p
 
 s32 PS4_SYSV_ABI sceKernelAvailableDirectMemorySize(u64 search_start, u64 search_end, u64 alignment,
                                                     PAddr* out_addr, u64* out_size) {
+    RedirectVshDirectSearch(search_start, search_end);
     LOG_INFO(Kernel_Vmm, "called search_start = {:#x}, search_end = {:#x}, alignment = {:#x}",
              search_start, search_end, alignment);
 

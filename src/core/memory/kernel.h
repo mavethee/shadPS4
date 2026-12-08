@@ -144,6 +144,8 @@ public:
 
     void InvalidateMemory(VAddr addr, u64 size) const;
 
+    void ReleaseProcessMemory(s32 pid);
+
 private:
     AddressSpace impl;
     BudgetState budget;

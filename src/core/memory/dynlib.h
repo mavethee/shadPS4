@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "common/elf_info.h"
 #include "common/sx_lock.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/threads.h"
@@ -326,6 +327,10 @@ public:
     s32 LoadStartModule(const std::filesystem::path& path, u64 args, const void* argp, int* result,
                         s32* out_error = nullptr, bool is_sysmodule = false, u32 flags = 0);
     s32 StopUnloadModule(s32 handle, u64 args, const void* argp, int* result);
+    void StopUnloadAll();
+    void SetSkipGuestHeapFree(bool skip) noexcept {
+        skip_guest_heap_free = skip;
+    }
     LibraryInfo* GetLibByAddr(VAddr address, u32 flags = 0);
     LibraryInfo* FindObjByHandle(s32 handle);
     s32 FindByGuestOrBaseName(std::string_view name);
@@ -362,6 +367,7 @@ public:
     std::unordered_set<void*> host_tls_allocs;
     bool dags_dirty{true};
     bool is_system_proc{false};
+    bool skip_guest_heap_free{false};
     AppHeapAPI heap_api{};
     Loader::SymbolsResolver hle_symbols{};
 
@@ -414,6 +420,9 @@ struct Proc {
     std::string cusa_name{};
     std::string sandbox_root{};
     s32 has_param_sfo{1};
+    Common::PSFAttributes psf_attributes{};
+    u32 firmware_ver{0};
+    bool has_psf_metadata{false};
     bool has_custom_app_info{false};
     std::array<u8, 0x48> raw_app_info{};
     void PS4_SYSV_ABI (*thread_dtor)(){};
@@ -428,7 +437,12 @@ struct Proc {
     s32 next_sysmodule_stub_handle{100};
     std::mutex state_mutex;
     std::condition_variable exit_cv;
+    bool need_scelibc{false};
+    bool need_fios2{false};
+    bool is_primary_process{true};
     bool exited{false};
+    std::atomic<bool> terminating{false};
+    std::atomic<bool> resources_cleaned{false};
     s32 exit_status{0};
 };
 

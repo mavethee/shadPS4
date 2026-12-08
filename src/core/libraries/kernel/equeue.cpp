@@ -15,8 +15,10 @@
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/kernel/posix_error.h"
+#include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
+#include "core/memory/dynlib.h"
 #include "core/net/guest_net.h"
 
 namespace Libraries::Kernel {
@@ -212,6 +214,7 @@ int EqueueInternal::WaitForEvents(OrbisKernelEvent* ev, int num, const OrbisKern
     }
     if (micros == 0) {
         // Wait indefinitely for events
+        ScopedSafeSuspend safe_suspend;
         if (HasPendingIoEvents()) {
             while (!m_closing && (count = GetTriggeredEvents(ev, num)) == 0) {
                 m_cond.wait_for(lock, std::chrono::milliseconds(10));
@@ -224,6 +227,7 @@ int EqueueInternal::WaitForEvents(OrbisKernelEvent* ev, int num, const OrbisKern
         }
     } else {
         // Wait up until the timeout value
+        ScopedSafeSuspend safe_suspend;
         if (HasPendingIoEvents()) {
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::microseconds(micros);
@@ -443,7 +447,10 @@ int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros)
             if (count > 0)
                 return count;
         }
-        std::this_thread::yield();
+        {
+            ScopedSafeSuspend safe_suspend;
+            std::this_thread::yield();
+        }
     } while (curr_clock < wait_end_us);
 
     return 0;
@@ -483,7 +490,9 @@ s32 PS4_SYSV_ABI posix_kqueue() {
     // Create the queue
     {
         std::scoped_lock lock{kqueues_mutex};
-        kqueues[kqueue_handle] = std::make_shared<EqueueInternal>(kqueue_handle, name);
+        const auto* cur_proc = Core::TryCurProc();
+        kqueues[kqueue_handle] =
+            std::make_shared<EqueueInternal>(kqueue_handle, name, cur_proc ? cur_proc->pid : 0);
     }
     LOG_INFO(Kernel_Event, "kqueue created with name {}", name);
 
@@ -607,7 +616,9 @@ int PS4_SYSV_ABI sceKernelCreateEqueue(OrbisKernelEqueue* eq, const char* name) 
     // Create the equeue
     {
         std::scoped_lock lock{kqueues_mutex};
-        kqueues[kqueue_handle] = std::make_shared<EqueueInternal>(kqueue_handle, name);
+        const auto* cur_proc = Core::TryCurProc();
+        kqueues[kqueue_handle] =
+            std::make_shared<EqueueInternal>(kqueue_handle, name, cur_proc ? cur_proc->pid : 0);
     }
     *eq = kqueue_handle;
 
@@ -628,6 +639,33 @@ bool CloseEqueue(OrbisKernelEqueue eq) {
 
     equeue->Close();
     return true;
+}
+
+void CleanupProcessEqueues(s32 pid) {
+    if (pid == 0) {
+        return;
+    }
+    std::vector<OrbisKernelEqueue> handles_to_close;
+    std::vector<std::shared_ptr<EqueueInternal>> closed;
+    {
+        std::scoped_lock lock{kqueues_mutex};
+        for (auto it = kqueues.begin(); it != kqueues.end();) {
+            if (it->second && it->second->OwnerPid() == pid) {
+                handles_to_close.push_back(it->first);
+                closed.push_back(std::move(it->second));
+                it = kqueues.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& equeue : closed) {
+        equeue->Close();
+    }
+    auto* handles = Common::Singleton<Core::FileSys::HandleTable>::Instance();
+    for (const auto eq : handles_to_close) {
+        handles->DeleteHandle(eq);
+    }
 }
 
 s32 FstatEqueue(s32 fd, OrbisKernelStat* sb) {

@@ -16,19 +16,45 @@
 
 namespace Core {
 
-void DmemManager::Init(u64 dmem_size) {
+void DmemManager::Init(u64 dmem_size, bool enable_vsh_partition) {
     m_total_size = dmem_size;
-    m_sentinel.start = dmem_size;
-    m_sentinel.end = 0x1000000000;
-    m_sentinel.is_free = true;
-    m_sentinel.mtype = DmemMemoryType::Invalid;
-    m_tree.Init(&m_header, 0, dmem_size);
-    m_tree.Link(m_tree.end(), &m_sentinel);
-    m_entry_count = 1;
+    m_has_vsh_partition = enable_vsh_partition && dmem_size < VSH_DMEM_BASE;
+    if (m_has_vsh_partition) {
+        // Keep VSH DirectMemory above the flexible pool so system processes cannot exhaust game
+        // DMEM.
+        m_vsh_barrier.start = dmem_size;
+        m_vsh_barrier.end = VSH_DMEM_BASE;
+        m_vsh_barrier.mtype = DmemMemoryType::WbOnion;
+        m_vsh_barrier.budget_id = 0xfe;
+        m_vsh_barrier.is_free = false;
+        m_sentinel.start = VSH_DMEM_BASE + VSH_DMEM_SIZE;
+        m_sentinel.end = 0x1000000000;
+        m_sentinel.is_free = true;
+        m_sentinel.mtype = DmemMemoryType::Invalid;
+        m_tree.Init(&m_header, 0, m_sentinel.start);
+        m_tree.Link(m_tree.end(), &m_sentinel);
+        m_tree.Link(m_tree.end(), &m_vsh_barrier);
+        m_entry_count = 2;
+    } else {
+        m_sentinel.start = dmem_size;
+        m_sentinel.end = 0x1000000000;
+        m_sentinel.is_free = true;
+        m_sentinel.mtype = DmemMemoryType::Invalid;
+        m_tree.Init(&m_header, 0, dmem_size);
+        m_tree.Link(m_tree.end(), &m_sentinel);
+        m_entry_count = 1;
+    }
 
     m_dmem_object = std::make_shared<VmObject>();
     m_dmem_object->type = VmObjectType::Device;
     m_dmem_object->flags |= VmObjectFlags::Dmem;
+}
+
+PAddr DmemManager::PartitionEnd(PAddr search_start) const {
+    if (m_has_vsh_partition && search_start >= VSH_DMEM_BASE) {
+        return std::min<PAddr>(VSH_DMEM_BASE + VSH_DMEM_SIZE, DMEM_MAX_ADDRESS);
+    }
+    return std::min<PAddr>(m_total_size, DMEM_MAX_ADDRESS);
 }
 
 s32 DmemManager::Allocate(PAddr search_start, PAddr search_end, u64 size, u64 alignment, u32 mtype,
@@ -43,7 +69,7 @@ s32 DmemManager::Allocate(PAddr search_start, PAddr search_end, u64 size, u64 al
     if (alignment == 0) {
         alignment = 1;
     }
-    search_end = std::min(search_end, DMEM_MAX_ADDRESS);
+    search_end = std::min(search_end, PartitionEnd(search_start));
     if (search_end <= search_start || search_end < size || search_end < (search_start + size)) {
         return ORBIS_KERNEL_ERROR_EAGAIN;
     }
@@ -59,6 +85,8 @@ s32 DmemManager::Allocate(PAddr search_start, PAddr search_end, u64 size, u64 al
     entry->start = addr;
     entry->end = addr + size;
     entry->mtype = static_cast<DmemMemoryType>(mtype);
+    const auto* cur_proc = TryCurProc();
+    entry->owner_pid = cur_proc ? cur_proc->pid : 0;
     entry->is_free = false;
     entry->budget_id = 0xff;
     auto it = m_tree.Link(prev, entry);
@@ -385,9 +413,10 @@ s32 DmemManager::QueryAvailable(PAddr search_start, PAddr search_end, u64 alignm
 
     std::scoped_lock lock{m_mutex};
 
-    PAddr astart = std::clamp<s64>(search_start, 0, DMEM_MAX_ADDRESS);
+    const PAddr partition_end = PartitionEnd(search_start);
+    PAddr astart = std::clamp<s64>(search_start, 0, partition_end);
     astart = Common::AlignUpPow2(astart, alignment);
-    const PAddr limit = std::clamp<s64>(search_end, 0, DMEM_MAX_ADDRESS);
+    const PAddr limit = std::clamp<s64>(search_end, 0, partition_end);
 
     PAddr best_addr = 0;
     u64 best_size = 0;
@@ -751,6 +780,9 @@ void DmemManager::SimplifyDmemEntry(Tree::iterator entry) {
     if (prev == m_tree.end()) {
         return;
     }
+    if (std::addressof(*prev) == &m_vsh_barrier || std::addressof(*entry) == &m_vsh_barrier) {
+        return;
+    }
 
     if (prev->mtype != entry->mtype || prev->allowed_prot != entry->allowed_prot) {
         return;
@@ -761,7 +793,7 @@ void DmemManager::SimplifyDmemEntry(Tree::iterator entry) {
     if (prev->is_free != entry->is_free) {
         return;
     }
-    if (prev->budget_id != entry->budget_id) {
+    if (prev->budget_id != entry->budget_id || prev->owner_pid != entry->owner_pid) {
         return;
     }
     if (prev->control_count != entry->control_count) {
@@ -859,11 +891,26 @@ void DmemManager::UnlinkRmap(DmemRmap* rmap) {
         m_rmap_head = rmap->next;
         return;
     }
-    for (auto* rmap = m_rmap_head; rmap; rmap = rmap->next) {
-        if (rmap->next == rmap) {
-            rmap->next = rmap->next;
+    for (auto* cur = m_rmap_head; cur; cur = cur->next) {
+        if (cur->next == rmap) {
+            cur->next = rmap->next;
             return;
         }
+    }
+}
+
+void DmemManager::FreeByPid(s32 pid) {
+    std::vector<std::pair<PAddr, u64>> ranges;
+    {
+        std::scoped_lock lock{m_mutex};
+        for (auto it = m_tree.begin(); it != m_tree.end(); ++it) {
+            if (it->IsAllocated() && it->owner_pid == pid) {
+                ranges.emplace_back(it->start, it->Size());
+            }
+        }
+    }
+    for (const auto& [start, size] : ranges) {
+        Free(start, size, false);
     }
 }
 

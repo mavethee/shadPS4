@@ -11,6 +11,7 @@
 #include "core/libraries/kernel/ipc.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/libs.h"
+#include "core/memory/dynlib.h"
 #include "pthread.h"
 
 namespace Libraries::Kernel {
@@ -48,6 +49,7 @@ public:
         bool timed_out = false;
 
         int priority = 0;
+        s32 owner_pid = 0;
     };
 
     EventFlagInternal(const std::string& name, ThreadMode thread_mode, QueueMode queue_mode,
@@ -117,11 +119,13 @@ public:
             return ORBIS_KERNEL_ERROR_EPERM;
         }
 
+        const auto* cur_proc = Core::TryCurProc();
         Waiter waiter{
             .bits = bits,
             .wait_mode = wait_mode,
             .clear_mode = clear_mode,
             .priority = g_curthread->attr.prio,
+            .owner_pid = cur_proc ? cur_proc->pid : 0,
         };
 
         if (ConditionMet(waiter)) {
@@ -145,8 +149,10 @@ public:
         };
 
         if (infinite) {
+            ScopedSafeSuspend safe_suspend;
             waiter.cv.wait(lock, wake);
         } else {
+            ScopedSafeSuspend safe_suspend;
             if (!waiter.cv.wait_for(lock, std::chrono::microseconds(timeout), wake)) {
 
                 RemoveWaiter(waiter);
@@ -226,6 +232,16 @@ public:
         }
     }
 
+    void CancelWaitersByPid(s32 pid) {
+        std::scoped_lock lock(m_mutex);
+        for (Waiter* waiter : m_waiters) {
+            if (waiter->owner_pid == pid) {
+                waiter->canceled = true;
+                waiter->cv.notify_one();
+            }
+        }
+    }
+
 private:
     std::mutex m_mutex;
 
@@ -300,7 +316,9 @@ int PS4_SYSV_ABI sceKernelCreateEventFlag(OrbisKernelEventFlag* ef, const char* 
 
     auto obj = std::make_shared<EventFlagInternal>(std::string(pName), thread_mode, queue_mode,
                                                    initPattern);
-    *ef = g_event_flags.Create(pName, (attr & ORBIS_KERNEL_EVF_ATTR_OPEN) != 0, obj);
+    const auto* cur_proc = Core::TryCurProc();
+    *ef = g_event_flags.Create(pName, (attr & ORBIS_KERNEL_EVF_ATTR_OPEN) != 0, obj,
+                               cur_proc ? cur_proc->pid : 0);
     return ORBIS_OK;
 }
 
@@ -318,7 +336,8 @@ int PS4_SYSV_ABI sceKernelOpenEventFlag(OrbisKernelEventFlag* ef, const char* pN
     if (std::strlen(pName) >= 32) {
         return ORBIS_KERNEL_ERROR_ENAMETOOLONG;
     }
-    const u64 handle = g_event_flags.Open(pName);
+    const auto* cur_proc = Core::TryCurProc();
+    const u64 handle = g_event_flags.Open(pName, cur_proc ? cur_proc->pid : 0);
     if (handle == 0) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
@@ -454,6 +473,15 @@ int PS4_SYSV_ABI sceKernelWaitEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
     }
 
     return result;
+}
+
+void WakeProcessEventFlags(s32 pid) {
+    g_event_flags.ForEachObject([pid](EventFlagInternal& evf) { evf.CancelWaitersByPid(pid); });
+}
+
+void CleanupProcessEventFlags(s32 pid) {
+    WakeProcessEventFlags(pid);
+    g_event_flags.EraseByPid(pid);
 }
 
 void RegisterKernelEventFlag(Core::Loader::SymbolsResolver* sym) {

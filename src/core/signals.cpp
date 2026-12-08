@@ -18,6 +18,8 @@
 static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 #else
 #include <csignal>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <pthread.h>
 #ifdef ARCH_X86_64
 #include <Zydis/Formatter.h>
@@ -321,6 +323,25 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
         if (thread && thread->DispatchSignal(NativeToOrbisSignal(sig), info_p, context_p)) {
             return;
         }
+        const auto& mc = context.uc_mcontext;
+        LOG_CRITICAL(Core,
+                     "Signal {} regs: rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rbx={:#x} "
+                     "rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x}",
+                     sig, mc.mc_rip, mc.mc_rsp, mc.mc_rbp, mc.mc_rax, mc.mc_rbx, mc.mc_rcx,
+                     mc.mc_rdx, mc.mc_rsi, mc.mc_rdi);
+        void* frames[32]{};
+        const int frame_count = backtrace(frames, 32);
+        for (int i = 0; i < frame_count; ++i) {
+            Dl_info dl{};
+            if (dladdr(frames[i], &dl) != 0 && dl.dli_sname != nullptr) {
+                const uintptr_t off = reinterpret_cast<uintptr_t>(frames[i]) -
+                                      reinterpret_cast<uintptr_t>(dl.dli_saddr);
+                LOG_CRITICAL(Core, "  #{:02d}: {} ({}+{:#x})", i, fmt::ptr(frames[i]), dl.dli_sname,
+                             off);
+            } else {
+                LOG_CRITICAL(Core, "  #{:02d}: {}", i, fmt::ptr(frames[i]));
+            }
+        }
 
         UNREACHABLE_MSG("Unhandled signal {} at code address {}", sig, fmt::ptr(code_address));
     }
@@ -360,6 +381,7 @@ SignalDispatch::SignalDispatch() {
     action.sa_sigaction = SignalHandler;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, SIGUSR1);
 
     ASSERT_MSG(
         sigaction(SIGSEGV, &action, nullptr) == 0 && sigaction(SIGBUS, &action, nullptr) == 0 &&

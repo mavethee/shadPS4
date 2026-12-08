@@ -488,6 +488,7 @@ s32 PS4_SYSV_ABI posix_sigsuspend(const Sigset* sigmask) {
     thr->SetGuestSigmask(*sigmask);
 
     while (!thr->SigsuspendInterrupted().load(std::memory_order_acquire)) {
+        ScopedSafeSuspend safe_suspend;
         thr->SignalSema().acquire();
     }
 
@@ -526,6 +527,7 @@ s32 PS4_SYSV_ABI posix_sigwait(const Sigset* set, s32* sig) {
             return ORBIS_OK;
         }
 
+        ScopedSafeSuspend safe_suspend;
         thread->SignalSema().acquire();
     }
 }

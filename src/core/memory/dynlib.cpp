@@ -172,6 +172,9 @@ void MarkProcExited(s32 pid, s32 exit_code) {
         proc->exited = true;
         proc->exit_status = exit_code;
     }
+    if (proc->pid != PrimaryProc().pid) {
+        proc->terminating.store(true, std::memory_order_release);
+    }
     proc->exit_cv.notify_all();
 }
 
@@ -206,10 +209,13 @@ s32 ReapChildProc(s32 parent_pid, s32 target_pid, s32 options, s32* status_out) 
             }
         }
         if (exited_child) {
+            const s32 reaped_pid = exited_child->pid;
+            const s32 reaped_status = (exited_child->exit_status & 0xff) << 8;
+            Libraries::Kernel::FinalizeExitedChildProcess(*exited_child);
             if (status_out != nullptr) {
-                *status_out = (exited_child->exit_status & 0xff) << 8;
+                *status_out = reaped_status;
             }
-            return exited_child->pid;
+            return reaped_pid;
         }
         if (!candidate) {
             return -1;
@@ -225,6 +231,16 @@ s32 ReapChildProc(s32 parent_pid, s32 target_pid, s32 options, s32* status_out) 
 DynlibsInfo::DynlibsInfo() : p_vmspace{Memory::Instance()} {}
 
 DynlibsInfo::~DynlibsInfo() {
+    StopUnloadAll();
+}
+
+void DynlibsInfo::StopUnloadAll() {
+    std::scoped_lock lock{sx_bind};
+    pending_exec.reset();
+    libprogram = nullptr;
+    tls_objects.clear();
+    obj_count = 0;
+    dags_dirty = true;
     while (auto* entry = list_global.unlink_after(nullptr)) {
         delete entry;
     }
@@ -1545,10 +1561,10 @@ bool DynlibsInfo::ResolveHleSymbol(std::string_view name, Loader::SymbolType sym
         }
     } else {
         if (sr.library == "libc" && result.symbol.nidName == "Need_sceLibc") {
-            Libraries::SysModule::g_need_scelibc = true;
+            CurProc().need_scelibc = true;
         }
         if (sr.library == "libSceFios2" && result.symbol.nidName == "sceFiosInitialize") {
-            Libraries::SysModule::g_need_fios2 = true;
+            CurProc().need_fios2 = true;
         }
     }
     return false;
@@ -1727,6 +1743,9 @@ void DynlibsInfo::FreeTls(void* pointer) {
             std::free(pointer);
             return;
         }
+    }
+    if (skip_guest_heap_free) {
+        return;
     }
     if (heap_api && heap_api->heap_free) {
         heap_api->heap_free(pointer);

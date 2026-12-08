@@ -367,10 +367,30 @@ struct HostThreadContext {
     OrbisKernelExceptionHandlerStack sigaltstack{};
     Mcontext suspended_context{};
     std::atomic_bool is_suspended_in_signal{false};
+    std::atomic<u32> safe_suspend_depth{0};
 };
 
 extern thread_local HostThreadContext* g_curhostthread;
 extern thread_local Pthread* g_curthread;
+
+struct ScopedSafeSuspend {
+    HostThreadContext* ctx;
+
+    explicit ScopedSafeSuspend() noexcept : ctx(g_curhostthread) {
+        if (ctx != nullptr) {
+            ctx->safe_suspend_depth.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+
+    ~ScopedSafeSuspend() {
+        if (ctx != nullptr) {
+            ctx->safe_suspend_depth.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    ScopedSafeSuspend(const ScopedSafeSuspend&) = delete;
+    ScopedSafeSuspend& operator=(const ScopedSafeSuspend&) = delete;
+};
 
 HostThreadContext* GetHostThreadContext(Pthread* thread);
 std::shared_ptr<HostThreadContext> GetHostThreadContextShared(Pthread* thread);
@@ -617,6 +637,7 @@ struct Pthread {
         if (!ctx) {
             return false;
         }
+        ScopedSafeSuspend safe_suspend;
         if (abstime == THR_RELTIME) {
             constexpr u64 MaxUsec =
                 static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -720,6 +741,7 @@ using PthreadT = Pthread*;
 extern thread_local Pthread* g_curthread;
 
 PthreadAttr DefaultPthreadAttr();
+bool IsCurrentProcessTerminating() noexcept;
 void PthreadTestCancel();
 void PthreadCancelInterrupt() noexcept;
 #ifndef _WIN32
@@ -754,5 +776,10 @@ void RegisterThread(Core::Loader::SymbolsResolver* sym);
 void RegisterRtld(Core::Loader::SymbolsResolver* sym);
 void RegisterKernelEventFlag(Core::Loader::SymbolsResolver* sym);
 void RegisterPthreadClean(Core::Loader::SymbolsResolver* sym);
+void WakeProcessSemaphores(s32 pid);
+void CleanupProcessSemaphores(s32 pid);
+void WakeProcessEventFlags(s32 pid);
+void CleanupProcessEventFlags(s32 pid);
+void TerminateProcessThreads(Core::Proc& proc, bool exclude_current);
 
 } // namespace Libraries::Kernel

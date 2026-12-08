@@ -1080,7 +1080,7 @@ struct PatchModule {
         : start(module_ptr), end(module_ptr + module_size), patch_gen(module_size, module_ptr),
           trampoline_gen(trampoline_size, trampoline_ptr) {}
 };
-static std::map<u64, PatchModule> modules;
+static std::map<u64, std::shared_ptr<PatchModule>> modules;
 static std::shared_mutex modules_mutex;
 
 static bool HandleTrampolineError(PatchModule* module, const Xbyak::Error& error) {
@@ -1095,19 +1095,17 @@ static bool HandleTrampolineError(PatchModule* module, const Xbyak::Error& error
     return true;
 }
 
-static PatchModule* GetModule(const void* ptr) {
+static std::shared_ptr<PatchModule> FindPatchModule(const void* ptr, bool check_end) {
+    std::shared_lock modules_lock{modules_mutex};
     auto upper_bound = modules.upper_bound(reinterpret_cast<u64>(ptr));
     if (upper_bound == modules.begin()) {
         return nullptr;
     }
-    return &(std::prev(upper_bound)->second);
-}
-
-// Windows static guest red-zone protection
-static PatchModule* GetContainingModule(const void* ptr) {
-    auto* module = GetModule(ptr);
-    const auto* address = static_cast<const u8*>(ptr);
-    return module != nullptr && address < module->end ? module : nullptr;
+    const auto& module = std::prev(upper_bound)->second;
+    if (check_end && static_cast<const u8*>(ptr) >= module->end) {
+        return nullptr;
+    }
+    return module;
 }
 
 /// Returns a boolean indicating whether the instruction was patched, and the offset to advance past
@@ -1295,8 +1293,7 @@ static void SetRdtscResult(void* ctx, u64 guest_tsc, std::optional<u32> tsc_aux)
 }
 
 static bool TryExecuteScaledRdtscTrap(void* ctx, void* code_address) {
-    std::shared_lock modules_lock{modules_mutex};
-    auto* module = GetContainingModule(code_address);
+    const auto module = FindPatchModule(code_address, true);
     if (module == nullptr) {
         return false;
     }
@@ -1475,8 +1472,7 @@ static bool TryExecuteIllegalInstruction(void* ctx, void* code_address) {
 
 static bool TryPatchJit(void* code_address) {
     auto* code = static_cast<u8*>(code_address);
-    std::shared_lock modules_lock{modules_mutex};
-    auto* module = GetContainingModule(code);
+    const auto module = FindPatchModule(code, true);
     if (module == nullptr) {
         return false;
     }
@@ -1484,17 +1480,16 @@ static bool TryPatchJit(void* code_address) {
     std::unique_lock lock{module->mutex};
 
     // Return early if already patched, in case multiple threads signaled at the same time.
-    if (std::ranges::find(module->patched, code) != module->patched.end()) {
+    if (module->patched.contains(code)) {
         return true;
     }
 
-    return TryPatch(code, module).first;
+    return TryPatch(code, module.get()).first;
 }
 
 static void TryPatchAot(void* code_address, u64 code_size) {
     auto* code = static_cast<u8*>(code_address);
-    std::shared_lock modules_lock{modules_mutex};
-    auto* module = GetModule(code);
+    const auto module = FindPatchModule(code, false);
     if (module == nullptr) {
         return;
     }
@@ -1503,7 +1498,7 @@ static void TryPatchAot(void* code_address, u64 code_size) {
 
     const auto* end = code + code_size;
     while (code < end) {
-        code += TryPatch(code, module, false).second;
+        code += TryPatch(code, module.get(), false).second;
     }
 }
 
@@ -2247,6 +2242,46 @@ static void LogRdtscPatchSummary(u64 segment_addr, const RdtscPatchStats& stats)
              stats.skipped);
 }
 
+static bool HasStaticPatchCandidate(uintptr_t function_start, uintptr_t function_end,
+                                    bool rdtsc_only) {
+    const auto* bytes = reinterpret_cast<const u8*>(function_start);
+    const size_t size = function_end - function_start;
+    for (size_t i = 0; i < size; ++i) {
+        const u8 b = bytes[i];
+        if (b == 0x0F && i + 1 < size) {
+            const u8 next = bytes[i + 1];
+            if (next == 0x31 || (next == 0x01 && i + 2 < size && bytes[i + 2] == 0xF9)) {
+                return true;
+            }
+            if (!rdtsc_only &&
+                (next == 0x2B || next == 0x52 || next == 0x53 || next == 0x78 || next == 0x79)) {
+                return true;
+            }
+        }
+        if (rdtsc_only) {
+            continue;
+        }
+        if (b == 0xC5 && i + 2 < size) {
+            const u8 op = bytes[i + 2];
+            if (op == 0x52 || op == 0x53 || op == 0xC2) {
+                return true;
+            }
+        } else if (b == 0xC4 && i + 3 < size) {
+            const u8 op = bytes[i + 3];
+            if (op == 0x2C || op == 0x2D || op == 0x2E || op == 0x2F || op == 0x52 || op == 0x53 ||
+                op == 0xC2) {
+                return true;
+            }
+        }
+#if !defined(_WIN32) && !defined(__APPLE__)
+        if (b == 0x64) {
+            return true;
+        }
+#endif
+    }
+    return false;
+}
+
 /// Applies the CPU patches to every function of the segment. If red_zone_protection is true,
 /// the red-zone accesses of those functions are protected as well. If covered_ranges is not
 /// null, it receives the sorted address ranges of the decoded instructions.
@@ -2257,8 +2292,7 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                                                  bool rdtsc_only = false,
                                                  RdtscPatchStats* rdtsc_stats = nullptr) {
     RedZonePatchResult result{};
-    std::shared_lock modules_lock{modules_mutex};
-    auto* module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
+    const auto module = FindPatchModule(reinterpret_cast<void*>(segment_addr), true);
     if (module == nullptr || function_starts.empty()) {
         return result;
     }
@@ -2285,6 +2319,18 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
         }
 
         ++result.function_count;
+        if (!red_zone_protection &&
+            !HasStaticPatchCandidate(function_start, function_end, rdtsc_only)) {
+            if (covered_ranges != nullptr) {
+                if (!covered_ranges->empty() && function_start <= covered_ranges->back().second) {
+                    covered_ranges->back().second =
+                        std::max(covered_ranges->back().second, function_end);
+                } else {
+                    covered_ranges->emplace_back(function_start, function_end);
+                }
+            }
+            continue;
+        }
         auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
         if (red_zone_protection) {
             AnalyzeRedZoneLiveness(function);
@@ -2321,7 +2367,7 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                 ++result.cpu_patch_instruction_count;
                 continue;
             }
-            const auto [patched, _] = TryPatch(reinterpret_cast<u8*>(address), module);
+            const auto [patched, _] = TryPatch(reinterpret_cast<u8*>(address), module.get());
             result.inplace_cpu_patch_instruction_count += patched;
             if (IsInPlaceMemoryPatch(decoded.instruction.mnemonic)) {
                 const RedZoneMask red_zone_live = decoded.red_zone_live;
@@ -2422,7 +2468,7 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                 }
             } catch (const Xbyak::Error& error) {
                 module->trampoline_gen.setSize(trampoline_offset);
-                if (HandleTrampolineError(module, error)) {
+                if (HandleTrampolineError(module.get(), error)) {
                     return std::nullopt;
                 }
                 throw;
@@ -2572,7 +2618,7 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             const auto& rewrite = rewrite_sites.at(site);
             const auto& decoded = function.instructions.at(site);
             if (!rewrite.protect_red_zone &&
-                TryInstallRdtscTrap(module, site, decoded.instruction)) {
+                TryInstallRdtscTrap(module.get(), site, decoded.instruction)) {
                 ++result.patched_cpu_patch_instruction_count;
                 if (rdtsc_stats != nullptr) {
                     ++rdtsc_stats->trapped;
@@ -2873,8 +2919,7 @@ static u8* FindScalarCompareInstructionStart(u8* opcode, const u8* lower_bound) 
 /// The bytes after the last range are skipped, as they hold read-only data.
 static void PatchUncoveredCpuInstructions(u64 segment_addr, const AddressRanges& covered_ranges,
                                           RedZonePatchResult& result) {
-    std::shared_lock modules_lock{modules_mutex};
-    auto* module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
+    const auto module = FindPatchModule(reinterpret_cast<void*>(segment_addr), true);
     if (module == nullptr) {
         return;
     }
@@ -2897,7 +2942,7 @@ static void PatchUncoveredCpuInstructions(u64 segment_addr, const AddressRanges&
             if (decoded.instruction.length == 0 || FindMatchingPatch(decoded) == nullptr) {
                 continue;
             }
-            if (TryPatch(start, module).first) {
+            if (TryPatch(start, module.get()).first) {
                 ++result.uncovered_inplace_cpu_patch_instruction_count;
             } else if (!IsInPlaceMemoryPatch(decoded.instruction.mnemonic)) {
                 ++result.uncovered_unsupported_cpu_patch_instruction_count;
@@ -2917,8 +2962,7 @@ static void PatchUncoveredCpuInstructions(u64 segment_addr, const AddressRanges&
 
 static void PatchUncoveredRdtsc(u64 segment_addr, u64 segment_size,
                                 const AddressRanges& covered_ranges, RdtscPatchStats& stats) {
-    std::shared_lock modules_lock{modules_mutex};
-    auto* module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
+    const auto module = FindPatchModule(reinterpret_cast<void*>(segment_addr), true);
     if (module == nullptr || segment_size == 0) {
         return;
     }
@@ -3085,7 +3129,7 @@ static void PatchUncoveredRdtsc(u64 segment_addr, u64 segment_size,
                 }
             } catch (const Xbyak::Error& error) {
                 trampoline_gen.setSize(trampoline_offset);
-                HandleTrampolineError(module, error);
+                HandleTrampolineError(module.get(), error);
                 ++stats.skipped;
                 continue;
             }
@@ -3178,8 +3222,7 @@ static bool PatchesIllegalInstructionHandler(void* context) {
     // Windows static guest red-zone protection
     bool inspect_short_cpu_patch = !WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
     if (!inspect_short_cpu_patch) {
-        std::shared_lock modules_lock{modules_mutex};
-        inspect_short_cpu_patch = GetContainingModule(code_address) != nullptr;
+        inspect_short_cpu_patch = FindPatchModule(code_address, true) != nullptr;
     }
 #else
     constexpr bool inspect_short_cpu_patch = true;
@@ -3227,16 +3270,22 @@ void RegisterPatchModule(void* module_ptr, u64 module_size, void* trampoline_are
     std::call_once(init_flag, PatchesInit);
 
     const auto module_addr = reinterpret_cast<u64>(module_ptr);
+    auto module =
+        std::make_shared<PatchModule>(static_cast<u8*>(module_ptr), module_size,
+                                      static_cast<u8*>(trampoline_area_ptr), trampoline_area_size);
     std::unique_lock modules_lock{modules_mutex};
-    modules.emplace(std::piecewise_construct, std::forward_as_tuple(module_addr),
-                    std::forward_as_tuple(static_cast<u8*>(module_ptr), module_size,
-                                          static_cast<u8*>(trampoline_area_ptr),
-                                          trampoline_area_size));
+    modules.emplace(module_addr, std::move(module));
 }
 
 void UnregisterPatchModule(void* module_ptr) {
-    std::unique_lock modules_lock{modules_mutex};
-    modules.erase(reinterpret_cast<u64>(module_ptr));
+    std::shared_ptr<PatchModule> removed;
+    {
+        std::unique_lock modules_lock{modules_mutex};
+        if (const auto it = modules.find(reinterpret_cast<u64>(module_ptr)); it != modules.end()) {
+            removed = std::move(it->second);
+            modules.erase(it);
+        }
+    }
 }
 
 void PrePatchInstructions(u64 segment_addr, u64 segment_size) {

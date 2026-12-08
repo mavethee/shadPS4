@@ -71,7 +71,10 @@ void MemoryManager::SetupMemoryRegions(u64 flexible_size, bool use_extended_mem1
     total_direct_size = total_size - flexible_size;
 
     // Initialize dmem and flexible allocators to match limits
-    dmem.Init(total_direct_size);
+    const bool enable_vsh_partition =
+        Core::PrimaryProc().process_type == Libraries::Kernel::ORBIS_KERNEL_PROCESS_TYPE_SYSTEM &&
+        total_direct_size < DmemManager::VSH_DMEM_BASE;
+    dmem.Init(total_direct_size, enable_vsh_partition);
     budget.mlock_limit.fill(total_flexible_size);
     budget.mlock_limit[static_cast<u8>(BudgetPtype::System)] = flex_pool.GetTotalSize();
 
@@ -609,6 +612,16 @@ void MemoryManager::InvalidateMemory(const VAddr addr, const u64 size) const {
     if (rasterizer) {
         rasterizer->InvalidateMemory(addr, size);
     }
+}
+
+void MemoryManager::ReleaseProcessMemory(s32 pid) {
+    if (pid == 0) {
+        return;
+    }
+    dmem.FreeByPid(pid);
+    vm_map.DeleteByPid(pid);
+    std::scoped_lock vnode_lock{vnode_mutex};
+    std::erase_if(vnode_objects, [](const auto& kv) { return kv.second.expired(); });
 }
 
 } // namespace Core

@@ -1,15 +1,23 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <optional>
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "core/cpu_patches.h"
 #include "core/emulator_settings.h"
+#include "core/file_format/psf.h"
 #include "core/file_sys/devices/dipsw_device.h"
 #include "core/file_sys/fs.h"
+#include "core/libraries/app_content/app_content.h"
+#include "core/libraries/audio/audioout.h"
+#include "core/libraries/kernel/equeue.h"
+#include "core/libraries/kernel/file_system.h"
 #include "core/libraries/kernel/ipmi.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/orbis_error.h"
@@ -17,7 +25,10 @@
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/kernel/threads.h"
 #include "core/libraries/kernel/threads/pthread.h"
+#include "core/libraries/kernel/threads/thread_state.h"
 #include "core/libraries/libs.h"
+#include "core/libraries/pad/pad.h"
+#include "core/libraries/videoout/video_out.h"
 #include "core/memory/dynlib.h"
 #include "core/memory/kern_dynlib.h"
 #include "core/memory/kernel.h"
@@ -25,7 +36,137 @@
 
 namespace Libraries::Kernel {
 
-static s32 g_neo_mode = -1;
+static std::atomic<s32> g_neo_mode{-1};
+static std::atomic<s32> g_application_focus_app_id{0};
+static std::atomic<s32> g_controller_focus_app_id{0};
+static std::mutex g_metadata_mutex;
+static std::optional<s32> g_active_metadata_app_id;
+static Common::ElfInfo::MetadataSnapshot g_vsh_elf_snapshot{};
+static PSF g_vsh_psf_snapshot{};
+static std::mutex g_title_updater_mutex;
+static std::function<void()> g_title_updater;
+
+static void NotifyWindowTitleChanged() {
+    std::function<void()> cb;
+    {
+        std::scoped_lock lk{g_title_updater_mutex};
+        cb = g_title_updater;
+    }
+    if (cb) {
+        cb();
+    }
+}
+
+static s32 FindFallbackFocusAppId(s32 excluding_app_id) {
+    s32 fallback = 0;
+    for (const auto& proc : Core::ListProcs()) {
+        if (!proc || proc->exited || proc->app_id == excluding_app_id) {
+            continue;
+        }
+        if (proc->process_name.find("SceShellUI") != std::string::npos) {
+            return proc->app_id;
+        }
+        if (fallback == 0 && proc->pid != Core::PrimaryProc().pid) {
+            fallback = proc->app_id;
+        }
+    }
+    return fallback;
+}
+
+static void LoadChildProcessMetadata(Core::Proc& child, const std::string& guest_path) {
+    auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
+    std::vector<std::string> candidates;
+    if (!child.sandbox_root.empty()) {
+        candidates.push_back(child.sandbox_root + "/app0/sce_sys/param.sfo");
+        candidates.push_back(child.sandbox_root + "/sce_sys/param.sfo");
+    } else if (!guest_path.empty() && guest_path.front() == '/') {
+        const auto pos = guest_path.rfind('/');
+        if (pos != std::string::npos && pos > 0) {
+            candidates.push_back(guest_path.substr(0, pos) + "/sce_sys/param.sfo");
+        }
+    }
+
+    PSF psf;
+    bool loaded_psf = false;
+    std::string loaded_psf_dir;
+    for (const auto& candidate : candidates) {
+        if (auto handle = mnt->Open(candidate, false)) {
+            if (psf.Open(handle)) {
+                loaded_psf = true;
+                const auto pos = candidate.rfind('/');
+                if (pos != std::string::npos) {
+                    loaded_psf_dir = candidate.substr(0, pos);
+                }
+                break;
+            }
+        }
+    }
+    if (!loaded_psf) {
+        return;
+    }
+
+    std::string serial;
+    if (const auto content_id = psf.GetString("CONTENT_ID");
+        content_id.has_value() && content_id->size() >= 16) {
+        serial = std::string(content_id->substr(7, 9));
+    } else if (const auto title_id = psf.GetString("TITLE_ID")) {
+        serial = std::string(*title_id);
+    }
+    if (!serial.empty()) {
+        child.cusa_name = serial;
+    }
+
+    const u32 raw_fw = static_cast<u32>(psf.GetInteger("SYSTEM_VER").value_or(0x4700000));
+    child.firmware_ver = raw_fw & 0xFFF00000;
+    if (const auto raw_attrs = psf.GetInteger("ATTRIBUTE")) {
+        child.psf_attributes.raw = static_cast<u32>(*raw_attrs);
+    }
+    child.has_psf_metadata = true;
+
+    if (child.process_type != ORBIS_KERNEL_PROCESS_TYPE_BIG_APP) {
+        return;
+    }
+
+    std::scoped_lock lk{g_metadata_mutex};
+    if (!g_active_metadata_app_id.has_value()) {
+        g_vsh_elf_snapshot = Common::ElfInfo::Instance().SaveMetadata();
+        g_vsh_psf_snapshot = *Common::Singleton<PSF>::Instance();
+    }
+    g_active_metadata_app_id = child.app_id;
+    *Common::Singleton<PSF>::Instance() = psf;
+
+    auto meta = Common::ElfInfo::Instance().SaveMetadata();
+    meta.initialized = true;
+    if (!serial.empty()) {
+        meta.game_serial = serial;
+    }
+    meta.title = std::string(psf.GetString("TITLE").value_or("Unknown title"));
+    meta.app_ver = std::string(psf.GetString("APP_VER").value_or("Unknown version"));
+    meta.firmware_ver = child.firmware_ver;
+    meta.raw_firmware_ver = raw_fw;
+    meta.sdk_ver = child.compiled_sdk_version != 0
+                       ? child.compiled_sdk_version
+                       : Common::ElfInfo::ParsePubtoolSdkVer(
+                             psf.GetString("PUBTOOLINFO").value_or(""), raw_fw);
+    meta.psf_attributes = child.psf_attributes;
+    if (!loaded_psf_dir.empty()) {
+        if (auto splash = mnt->ReadFile(loaded_psf_dir + "/pic1.png")) {
+            meta.splash_data = std::move(*splash);
+        }
+        const auto app0_pos = loaded_psf_dir.rfind("/sce_sys");
+        if (app0_pos != std::string::npos) {
+            bool is_read_only = false;
+            const auto host_app0 =
+                mnt->GetHostPath(loaded_psf_dir.substr(0, app0_pos), &is_read_only);
+            if (!host_app0.empty()) {
+                meta.game_folder = host_app0;
+            }
+        }
+    }
+    Common::ElfInfo::Instance().RestoreMetadata(meta);
+    g_neo_mode.store(-1, std::memory_order_relaxed);
+    NotifyWindowTitleChanged();
+}
 
 s32 PS4_SYSV_ABI sceKernelIsInSandbox() {
     return 1;
@@ -40,11 +181,16 @@ s32 PS4_SYSV_ABI sceKernelIsAuthenticNeo() {
 }
 
 s32 PS4_SYSV_ABI sceKernelIsNeoMode() {
-    if (g_neo_mode == -1) {
-        g_neo_mode = EmulatorSettings.IsNeo() &&
-                     Common::ElfInfo::Instance().GetPSFAttributes().support_neo_mode;
+    if (g_neo_mode.load(std::memory_order_relaxed) == -1) {
+        const auto* proc = Core::TryCurProc();
+        const bool supports_neo =
+            (proc != nullptr && proc->has_psf_metadata)
+                ? proc->psf_attributes.support_neo_mode.Value() != 0
+                : Common::ElfInfo::Instance().GetPSFAttributes().support_neo_mode.Value() != 0;
+        g_neo_mode.store((EmulatorSettings.IsNeo() && supports_neo) ? 1 : 0,
+                         std::memory_order_relaxed);
     }
-    return g_neo_mode;
+    return g_neo_mode.load(std::memory_order_relaxed);
 }
 
 s32 PS4_SYSV_ABI sceKernelSwitchToNeoMode(u32 flags) {
@@ -52,7 +198,7 @@ s32 PS4_SYSV_ABI sceKernelSwitchToNeoMode(u32 flags) {
     if (!EmulatorSettings.IsNeo()) {
         return ORBIS_KERNEL_ERROR_ENODEV;
     }
-    g_neo_mode = 1;
+    g_neo_mode.store(1, std::memory_order_relaxed);
     Core::UpdateGuestTscMultiplier();
     return 0;
 }
@@ -91,15 +237,14 @@ s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
     return ORBIS_OK;
 }
 
-s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersionByPid(s32 pid, u64* ver) {
+s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersionByPid(s32 pid, s32* ver) {
     const auto proc = Core::FindProc(pid);
     if (!proc) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
     if (ver != nullptr) {
         const u32 sdk = proc->compiled_sdk_version;
-        *ver = static_cast<u64>(
-            sdk != 0 ? sdk : static_cast<u32>(Common::ElfInfo::Instance().CompiledSdkVer()));
+        *ver = sdk != 0 ? static_cast<s32>(sdk) : Common::ElfInfo::Instance().CompiledSdkVer();
     }
     return ORBIS_OK;
 }
@@ -135,7 +280,10 @@ s32 PS4_SYSV_ABI sceKernelInternalMemoryGetModuleSegmentInfo(u64* seg_info) {
 
 s32 PS4_SYSV_ABI sceKernelGetCpumode() {
     LOG_DEBUG(Lib_Kernel, "called");
-    auto& attrs = Common::ElfInfo::Instance().GetPSFAttributes();
+    const auto* proc = Core::TryCurProc();
+    const auto& attrs = (proc != nullptr && proc->has_psf_metadata)
+                            ? proc->psf_attributes
+                            : Common::ElfInfo::Instance().GetPSFAttributes();
     u32 is_cpu6 = attrs.six_cpu_mode.Value();
     u32 is_cpu7 = attrs.seven_cpu_mode.Value();
     if (is_cpu6 == 1 && is_cpu7 == 1) {
@@ -468,7 +616,8 @@ void* PS4_SYSV_ABI RforkTrampoline(void* raw) {
 
     const s32 status = func(arg);
     Core::MarkProcExited(child_pid, status);
-    CleanupProcessIpmi(child_pid);
+    const auto proc = Core::FindProc(child_pid);
+    OnProcessExit(child_pid, proc ? proc->app_id : 0);
     return nullptr;
 }
 
@@ -529,16 +678,24 @@ s32 SpawnGuestProcess(const std::string& guest_path, const std::vector<std::stri
         }
     }
     child->sandbox_root = std::move(normalized_sandbox);
-    child->compiled_sdk_version = parent.compiled_sdk_version;
 
     {
         Core::ScopedCurProc proc_scope{child.get()};
         if (child->p_dynlib.ProcInitializeStep1(guest_path) != 0 ||
             child->p_dynlib.ProcInitializeStep2() != 0) {
             Core::MarkProcExited(child->pid, -1);
+            FinalizeExitedChildProcess(*child);
             return ORBIS_KERNEL_ERROR_ENOEXEC;
         }
     }
+
+    const auto* proc_param = child->p_dynlib.GetProcParam();
+    if (proc_param != nullptr && proc_param->sdk_version != 0) {
+        child->compiled_sdk_version = static_cast<u32>(proc_param->sdk_version);
+    } else {
+        child->compiled_sdk_version = parent.compiled_sdk_version;
+    }
+    LoadChildProcessMetadata(*child, guest_path);
 
     std::vector<std::string> launch_args = args;
     if (launch_args.empty()) {
@@ -551,13 +708,120 @@ s32 SpawnGuestProcess(const std::string& guest_path, const std::vector<std::stri
     return ORBIS_OK;
 }
 
+void SetApplicationFocusAppId(s32 app_id) {
+    g_application_focus_app_id.store(app_id, std::memory_order_relaxed);
+    NotifyWindowTitleChanged();
+}
+
+s32 GetApplicationFocusAppId() {
+    return g_application_focus_app_id.load(std::memory_order_relaxed);
+}
+
+void SetControllerFocusAppId(s32 app_id) {
+    g_controller_focus_app_id.store(app_id, std::memory_order_relaxed);
+}
+
+s32 GetControllerFocusAppId() {
+    return g_controller_focus_app_id.load(std::memory_order_relaxed);
+}
+
+s32 PS4_SYSV_ABI sceApplicationSetApplicationFocus(s32 app_id) {
+    LOG_INFO(Lib_Kernel, "called, app_id = {:#x}", app_id);
+    SetApplicationFocusAppId(app_id);
+    return ORBIS_OK;
+}
+
+s32 PS4_SYSV_ABI sceApplicationSetControllerFocus(s32 app_id) {
+    LOG_INFO(Lib_Kernel, "called, app_id = {:#x}", app_id);
+    SetControllerFocusAppId(app_id);
+    return ORBIS_OK;
+}
+
+void SetApplicationNeoMode(bool enabled) {
+    g_neo_mode.store(enabled ? 1 : 0, std::memory_order_relaxed);
+    Core::UpdateGuestTscMultiplier();
+}
+
+void RegisterWindowTitleUpdater(std::function<void()> callback) {
+    std::scoped_lock lk{g_title_updater_mutex};
+    g_title_updater = std::move(callback);
+}
+
+void OnProcessExit(s32 pid, s32 app_id) {
+    CleanupProcessIpmi(pid);
+    Libraries::VideoOut::CleanupProcessVideoOut(pid);
+    Libraries::Pad::CleanupProcessPad(pid);
+    Libraries::AudioOut::CleanupProcessAudioOut(pid);
+    Libraries::AppContent::CleanupProcessAppContent(pid);
+    CleanupProcessEqueues(pid);
+    WakeProcessSemaphores(pid);
+    WakeProcessEventFlags(pid);
+    if (app_id == 0) {
+        return;
+    }
+    for (const auto& proc : Core::ListProcs()) {
+        if (proc && !proc->exited && proc->pid != pid && proc->app_id == app_id) {
+            return;
+        }
+    }
+    const s32 fallback = FindFallbackFocusAppId(app_id);
+    if (g_application_focus_app_id.load(std::memory_order_relaxed) == app_id) {
+        g_application_focus_app_id.store(fallback, std::memory_order_relaxed);
+    }
+    if (g_controller_focus_app_id.load(std::memory_order_relaxed) == app_id) {
+        g_controller_focus_app_id.store(fallback, std::memory_order_relaxed);
+    }
+    bool metadata_restored = false;
+    {
+        std::scoped_lock lk{g_metadata_mutex};
+        if (g_active_metadata_app_id == app_id) {
+            Common::ElfInfo::Instance().RestoreMetadata(g_vsh_elf_snapshot);
+            *Common::Singleton<PSF>::Instance() = g_vsh_psf_snapshot;
+            g_active_metadata_app_id.reset();
+            g_neo_mode.store(-1, std::memory_order_relaxed);
+            Core::UpdateGuestTscMultiplier();
+            metadata_restored = true;
+        }
+    }
+    if (metadata_restored || fallback != 0) {
+        NotifyWindowTitleChanged();
+    }
+}
+
+void FinalizeExitedChildProcess(Core::Proc& proc) {
+    if (proc.pid == Core::PrimaryProc().pid ||
+        proc.resources_cleaned.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    proc.p_dynlib.SetSkipGuestHeapFree(true);
+    ThrState::Instance()->CollectForProcess(&proc);
+    CleanupProcessSemaphores(proc.pid);
+    CleanupProcessEventFlags(proc.pid);
+    CleanupProcessFiles(proc.pid);
+    proc.p_dynlib.StopUnloadAll();
+    Core::Memory::Instance()->ReleaseProcessMemory(proc.pid);
+}
+
+void TerminateChildProcess(Core::Proc& proc, s32 exit_code) {
+    if (proc.pid == Core::PrimaryProc().pid) {
+        return;
+    }
+    proc.terminating.store(true, std::memory_order_release);
+    Core::MarkProcExited(proc.pid, exit_code);
+    OnProcessExit(proc.pid, proc.app_id);
+    const bool self_exit = g_curhostthread != nullptr && g_curhostthread->owner_proc == &proc;
+    TerminateProcessThreads(proc, self_exit);
+    if (!self_exit) {
+        FinalizeExitedChildProcess(proc);
+    }
+}
+
 s32 PS4_SYSV_ABI exit(s32 status) {
     auto& proc = Core::CurProc();
     if (proc.pid == Core::PrimaryProc().pid) {
         UNREACHABLE_MSG("Exiting with status code {}", status);
     }
-    Core::MarkProcExited(proc.pid, status);
-    CleanupProcessIpmi(proc.pid);
+    TerminateChildProcess(proc, status);
     posix_pthread_exit(reinterpret_cast<void*>(static_cast<intptr_t>(status)));
     return 0;
 }
@@ -816,6 +1080,10 @@ void RegisterProcess(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("JSNgID8Bupk", "libSceDipsw", 1, "libSceDipsw", sceKernelCheckDipsw);
     LIB_FUNCTION("UtO0OHMCgmI", "libSceDipsw", 1, "libSceDipsw", sceKernelIsDevelopmentMode);
     LIB_FUNCTION("PKg59uLpHNI", "libSceDipsw", 1, "libSceDipsw", sceKernelIsAssistMode);
+    LIB_FUNCTION("S5pL+zLvJPI", "libSceSysCore", 1, "libSceSysCore",
+                 sceApplicationSetApplicationFocus);
+    LIB_FUNCTION("bn3xT3DX1o8", "libSceSysCore", 1, "libSceSysCore",
+                 sceApplicationSetControllerFocus);
 }
 
 } // namespace Libraries::Kernel

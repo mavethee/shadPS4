@@ -183,6 +183,7 @@ struct OrbisAppMessagingMessage {
 static_assert(sizeof(OrbisAppMessagingMessage) == 0x2018);
 
 bool IsSplashVisible();
+bool IsImposeScreenOverlaid();
 
 int PS4_SYSV_ABI sceAppMessagingClearEventFlag(u32 app_id, u64 bit_pattern);
 int PS4_SYSV_ABI sceAppMessagingReceiveMsg(OrbisAppMessagingMessage* msg);
@@ -459,14 +460,14 @@ int PS4_SYSV_ABI sceShellCoreUtilResetAutoPowerDownTimer();
 int PS4_SYSV_ABI sceShellCoreUtilResetBgdcConfig();
 int PS4_SYSV_ABI sceShellCoreUtilSetAppData();
 int PS4_SYSV_ABI sceShellCoreUtilSetBgmProhibition();
-int PS4_SYSV_ABI sceShellCoreUtilSetDeviceIndexBehavior();
+int PS4_SYSV_ABI sceShellCoreUtilSetDeviceIndexBehavior(u8 mode, u32 user_id, u16 param);
 int PS4_SYSV_ABI sceShellCoreUtilSetGameLiveStreamingOnAirFlag();
 int PS4_SYSV_ABI sceShellCoreUtilSetGameLiveStreamingStatus();
 int PS4_SYSV_ABI sceShellCoreUtilSetGnmCompositorOnScreenProfilerFlag();
 int PS4_SYSV_ABI sceShellCoreUtilSetGpuLoadEmulationMode();
 int PS4_SYSV_ABI sceShellCoreUtilSetGpuLoadEmulationModeByAppId();
 int PS4_SYSV_ABI sceShellCoreUtilSetIDUMode();
-int PS4_SYSV_ABI sceShellCoreUtilSetImposeStatusFlag();
+int PS4_SYSV_ABI sceShellCoreUtilSetImposeStatusFlag(s32 flag);
 int PS4_SYSV_ABI sceShellCoreUtilSetPsStoreIconLayout();
 int PS4_SYSV_ABI sceShellCoreUtilSetPsStoreIconState();
 int PS4_SYSV_ABI sceShellCoreUtilSetRemotePlayStatus();

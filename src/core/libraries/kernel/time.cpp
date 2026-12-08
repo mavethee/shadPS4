@@ -12,8 +12,10 @@
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/kernel/posix_error.h"
 #include "core/libraries/kernel/process.h"
+#include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
+#include "core/memory/dynlib.h"
 
 #ifdef _WIN64
 #include <psapi.h>
@@ -78,9 +80,23 @@ static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTime
         SetPosixErrno(EINVAL);
         return -1;
     }
+    const auto* proc = Core::TryCurProc();
+    const std::atomic<bool>* stop_flag = proc != nullptr ? &proc->terminating : nullptr;
+    if (stop_flag != nullptr && stop_flag->load(std::memory_order_acquire)) {
+        if (rmtp) {
+            rmtp->tv_sec = rqtp->tv_sec;
+            rmtp->tv_nsec = rqtp->tv_nsec;
+        }
+        SetPosixErrno(EINTR);
+        return -1;
+    }
     const auto duration = std::chrono::nanoseconds(rqtp->tv_sec * 1'000'000'000 + rqtp->tv_nsec);
-    std::chrono::nanoseconds remain;
-    const auto uninterrupted = Common::AccurateSleep(duration, &remain, interruptible);
+    std::chrono::nanoseconds remain{};
+    bool uninterrupted = false;
+    {
+        ScopedSafeSuspend safe_suspend;
+        uninterrupted = Common::AccurateSleep(duration, &remain, interruptible, stop_flag);
+    }
     if (rmtp) {
         rmtp->tv_sec = remain.count() / 1'000'000'000;
         rmtp->tv_nsec = remain.count() % 1'000'000'000;

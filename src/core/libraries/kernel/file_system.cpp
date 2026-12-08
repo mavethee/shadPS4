@@ -3361,6 +3361,7 @@ s32 PS4_SYSV_ABI posix_poll(OrbisPollFd* fds, u32 nfds, s32 timeout_ms) {
 }
 
 s32 PS4_SYSV_ABI posix_nmount(const OrbisKernelIovec* iov, u32 iovcnt, s32 flags) {
+    Core::FileSys::ClearVirtualPkgVerifyAllowance();
     if (iov == nullptr) {
         *__Error() = POSIX_EFAULT;
         return -1;
@@ -3578,6 +3579,13 @@ s32 PS4_SYSV_ABI posix_symlink(const char* name1, const char* name2) {
     mnt->InvalidateCache(*sanitized_link);
     LOG_INFO(Kernel_Fs, "Symlink {} -> {}", *sanitized_link, name1);
     return ORBIS_OK;
+}
+
+void CleanupProcessFiles(s32 pid) {
+    auto* h = Common::Singleton<Core::FileSys::HandleTable>::Instance();
+    for (const int fd : h->GetHandlesByPid(pid)) {
+        close(fd);
+    }
 }
 
 void RegisterFileSystem(Core::Loader::SymbolsResolver* sym) {

@@ -30,6 +30,7 @@ namespace Core::FileSys {
     const std::filesystem::path& root);
 
 [[nodiscard]] bool ConsumeVirtualPkgVerifyAllowance();
+void ClearVirtualPkgVerifyAllowance();
 [[nodiscard]] std::vector<u8> BuildVirtualPpbmData(u64 total_size);
 
 #ifdef _WIN64
@@ -181,6 +182,7 @@ struct File {
     std::atomic<FileType> type{FileType::Regular};
     std::atomic<u32> ref_count{1};
     std::atomic<s32> m_flags{0};
+    s32 owner_pid{0};
     std::filesystem::path m_host_name;
     std::string m_guest_name;
     std::unique_ptr<IFile> handle;
@@ -244,6 +246,7 @@ public:
     File* GetFile(int d);
     File* GetSocket(int d);
     std::vector<int> GetSocketHandles();
+    std::vector<int> GetHandlesByPid(s32 pid);
     File* GetFile(const std::filesystem::path& host_name);
     int GetFileDescriptor(File* file);
 

@@ -17,6 +17,7 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
+#include "core/memory/dynlib.h"
 
 namespace Libraries::Kernel {
 
@@ -96,7 +97,7 @@ static s32 PthreadSemWait(PthreadSem* sem, const OrbisKernelTimespec* abstime, u
             // the predicate and publishing the waiter are serialized with sem_post.
             curthread->CancelPoint() = true;
             curthread->ClearWake();
-            if (curthread->ShouldCancel()) {
+            if (curthread->ShouldCancel() || IsCurrentProcessTerminating()) {
                 curthread->CancelPoint() = false;
                 cancel_before_wait = true;
             } else {
@@ -228,6 +229,20 @@ public:
         wait_list.clear();
     }
 
+    void CancelWaitersByPid(s32 pid) {
+        std::scoped_lock lk{mutex};
+        for (auto it = wait_list.begin(); it != wait_list.end();) {
+            WaitingThread* waiter = *it;
+            if (waiter->owner_pid == pid) {
+                waiter->was_canceled = true;
+                waiter->sem.release();
+                it = wait_list.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
 public:
     struct WaitingThread {
         BinarySemaphore sem;
@@ -237,6 +252,7 @@ public:
         bool was_signaled{};
         bool was_deleted{};
         bool was_canceled{};
+        s32 owner_pid{};
 
         explicit WaitingThread(s32 need_count, bool is_fifo)
             : sem{0}, priority{0}, need_count{need_count} {
@@ -246,6 +262,8 @@ public:
             }
 
             thr_name = g_curthread->GetName();
+            const auto* cur_proc = Core::TryCurProc();
+            owner_pid = cur_proc ? cur_proc->pid : 0;
         }
 
         [[nodiscard]] s32 GetResult() const {
@@ -265,12 +283,18 @@ public:
             lk.unlock();
             if (!timeout) {
                 // Wait indefinitely until we are woken up.
-                sem.acquire();
+                {
+                    ScopedSafeSuspend safe_suspend;
+                    sem.acquire();
+                }
                 lk.lock();
             } else {
                 // Wait until timeout runs out, recording how much remaining time there was.
                 const auto start = std::chrono::high_resolution_clock::now();
-                sem.try_acquire_for(std::chrono::microseconds(*timeout));
+                {
+                    ScopedSafeSuspend safe_suspend;
+                    sem.try_acquire_for(std::chrono::microseconds(*timeout));
+                }
                 const auto end = std::chrono::high_resolution_clock::now();
                 const auto time =
                     std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
@@ -327,7 +351,9 @@ s32 PS4_SYSV_ABI sceKernelCreateSema(OrbisKernelSema* sem, const char* pName, u3
         return ORBIS_KERNEL_ERROR_ENAMETOOLONG;
     }
     auto obj = std::make_shared<OrbisSem>(initCount, maxCount, pName, (attr & 0x3u) == 1);
-    *sem = g_orbis_sems.Create(pName, (attr & ORBIS_KERNEL_SEMA_ATTR_OPEN) != 0, obj);
+    const auto* cur_proc = Core::TryCurProc();
+    *sem = g_orbis_sems.Create(pName, (attr & ORBIS_KERNEL_SEMA_ATTR_OPEN) != 0, obj,
+                               cur_proc ? cur_proc->pid : 0);
     return ORBIS_OK;
 }
 
@@ -338,7 +364,8 @@ s32 PS4_SYSV_ABI sceKernelOpenSema(OrbisKernelSema* sem, const char* pName) {
     if (std::strlen(pName) >= 32) {
         return ORBIS_KERNEL_ERROR_ENAMETOOLONG;
     }
-    const u64 handle = g_orbis_sems.Open(pName);
+    const auto* cur_proc = Core::TryCurProc();
+    const u64 handle = g_orbis_sems.Open(pName, cur_proc ? cur_proc->pid : 0);
     if (handle == 0) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
@@ -562,6 +589,15 @@ s32 PS4_SYSV_ABI scePthreadSemGetvalue(PthreadSem** sem, s32* sval) {
     }
 
     return ORBIS_OK;
+}
+
+void WakeProcessSemaphores(s32 pid) {
+    g_orbis_sems.ForEachObject([pid](OrbisSem& sem) { sem.CancelWaitersByPid(pid); });
+}
+
+void CleanupProcessSemaphores(s32 pid) {
+    WakeProcessSemaphores(pid);
+    g_orbis_sems.EraseByPid(pid);
 }
 
 void RegisterSemaphore(Core::Loader::SymbolsResolver* sym) {

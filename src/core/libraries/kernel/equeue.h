@@ -162,8 +162,12 @@ class EqueueInternal {
     };
 
 public:
-    explicit EqueueInternal(OrbisKernelEqueue handle, std::string_view name)
-        : m_handle(handle), m_name(name) {}
+    explicit EqueueInternal(OrbisKernelEqueue handle, std::string_view name, s32 owner_pid = 0)
+        : m_handle(handle), m_name(name), m_owner_pid(owner_pid) {}
+
+    s32 OwnerPid() const {
+        return m_owner_pid;
+    }
 
     std::string_view GetName() const {
         return m_name;
@@ -200,6 +204,7 @@ public:
 private:
     OrbisKernelEqueue m_handle;
     std::string m_name;
+    s32 m_owner_pid = 0;
     std::mutex m_mutex;
     bool m_closing = false;
     std::vector<EqueueEvent> m_events;
@@ -209,6 +214,7 @@ private:
 
 std::shared_ptr<EqueueInternal> GetEqueue(OrbisKernelEqueue eq);
 bool CloseEqueue(OrbisKernelEqueue eq);
+void CleanupProcessEqueues(s32 pid);
 s32 FstatEqueue(s32 fd, OrbisKernelStat* sb);
 u64 PS4_SYSV_ABI sceKernelGetEventData(const OrbisKernelEvent* ev);
 

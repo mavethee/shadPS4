@@ -56,8 +56,6 @@ s32 AllocStubHandle(Core::Proc& proc) {
 
 } // namespace
 
-bool g_need_scelibc = false, g_need_fios2 = false;
-
 s32 getModuleHandle(s32 id, s32* handle) {
     if (id == 0) {
         return ORBIS_SYSMODULE_ERROR_INVALID_VALUE;
@@ -601,11 +599,11 @@ s32 preloadModulesForLibkernel() {
             // On real hardware, module preloading must succeed or the game will abort.
             // To enable users to test homebrew easier, we'll log a critical error instead.
             if (g_modules_array[module_index].name == std::string("libc")) {
-                ASSERT_MSG(!g_need_scelibc,
+                ASSERT_MSG(!Core::CurProc().need_scelibc,
                            "libc.prx cannot be loaded, but the guest attempted to use it. "
                            "This usually indicates a corrupted dump.");
             } else if (g_modules_array[module_index].name == std::string("libSceFios2")) {
-                ASSERT_MSG(!g_need_fios2,
+                ASSERT_MSG(!Core::CurProc().need_fios2,
                            "libSceFios2.prx cannot be loaded, but the guest attempted to use it. "
                            "This usually indicates a corrupted dump.");
             } else {

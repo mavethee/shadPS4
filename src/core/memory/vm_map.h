@@ -124,6 +124,7 @@ struct VmMapEntry : SplayTreeNode {
     s32 wired_count{};
     u64 obj_entry_id{};
     VAddr anon_addr{};
+    s32 owner_pid{0};
     char name[32]{};
 
     u64 Size() const {
@@ -238,6 +239,8 @@ public:
     s32 FindAddress(VAddr* addr, u64 size, MemoryMapFlags flags, VmObject* object);
 
     s32 Delete(VAddr start, VAddr end);
+
+    void DeleteByPid(s32 pid);
 
     bool UpgradeLock();
 

@@ -20,6 +20,7 @@
 #include "common/singleton.h"
 #include "core/emulator_settings.h"
 #include "core/file_sys/fs.h"
+#include "core/libraries/audio/audioout.h"
 #include "core/libraries/kernel/ipmi.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/orbis_error.h"
@@ -36,6 +37,8 @@
 namespace Libraries::SystemService {
 
 bool g_splash_status{true};
+std::atomic<bool> g_impose_overlaid{false};
+constexpr u64 kImposeStatusBit = 0x4000000ULL;
 std::queue<OrbisSystemServiceEvent> g_event_queue;
 std::mutex g_event_queue_mutex;
 s32 g_sdk_version{};
@@ -98,6 +101,10 @@ static void SetCodecActivated(OrbisSystemServiceActivationType type, bool activa
 
 bool IsSplashVisible() {
     return EmulatorSettings.IsShowSplash() && g_splash_status;
+}
+
+bool IsImposeScreenOverlaid() {
+    return g_impose_overlaid.load(std::memory_order_relaxed);
 }
 
 struct AppMessagingMailbox {
@@ -2058,8 +2065,17 @@ int PS4_SYSV_ABI sceShellCoreUtilIsGameLiveStreamingOnAir() {
 }
 
 int PS4_SYSV_ABI sceShellCoreUtilIsImposeScreenOverlaid() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+    u64 ef = 0;
+    const int open_ret = Kernel::sceKernelOpenEventFlag(&ef, "SceShellCoreUtilUIStatus");
+    if (open_ret < 0) {
+        return g_impose_overlaid.load(std::memory_order_relaxed) ? 1 : 0;
+    }
+    u64 status = 0;
+    const int poll_ret = Kernel::sceKernelPollEventFlag(ef, kImposeStatusBit, 0x02, &status);
+    Kernel::sceKernelCloseEventFlag(ef);
+    const bool overlaid = poll_ret == ORBIS_OK;
+    g_impose_overlaid.store(overlaid, std::memory_order_relaxed);
+    return overlaid ? 1 : 0;
 }
 
 int PS4_SYSV_ABI sceShellCoreUtilIsInSystemSuspendBlackList() {
@@ -2317,9 +2333,23 @@ int PS4_SYSV_ABI sceShellCoreUtilSetBgmProhibition() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceShellCoreUtilSetDeviceIndexBehavior() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceShellCoreUtilSetDeviceIndexBehavior(u8 mode, u32 user_id, u16 param) {
+    u64 ef = 0;
+    const int open_ret = Kernel::sceKernelOpenEventFlag(&ef, "SceShellCoreUtilDevIdxBehavior");
+    if (open_ret < 0) {
+        return open_ret;
+    }
+    const int clear_ret = Kernel::sceKernelClearEventFlag(ef, 0ULL);
+    if (clear_ret < 0) {
+        Kernel::sceKernelCloseEventFlag(ef);
+        return clear_ret;
+    }
+    const u64 pattern = (static_cast<u64>(user_id) << 32) |
+                        ((static_cast<u64>(param) << 8) & 0xff00ULL) | static_cast<u64>(mode) |
+                        0xff0000ULL;
+    const int set_ret = Kernel::sceKernelSetEventFlag(ef, pattern);
+    Kernel::sceKernelCloseEventFlag(ef);
+    return set_ret < 0 ? set_ret : ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceShellCoreUtilSetGameLiveStreamingOnAirFlag() {
@@ -2352,9 +2382,17 @@ int PS4_SYSV_ABI sceShellCoreUtilSetIDUMode() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceShellCoreUtilSetImposeStatusFlag() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceShellCoreUtilSetImposeStatusFlag(s32 flag) {
+    g_impose_overlaid.store(flag != 0, std::memory_order_relaxed);
+    u64 ef = 0;
+    const int open_ret = Kernel::sceKernelOpenEventFlag(&ef, "SceShellCoreUtilUIStatus");
+    if (open_ret < 0) {
+        return ORBIS_OK;
+    }
+    const int ret = (flag != 0) ? Kernel::sceKernelSetEventFlag(ef, kImposeStatusBit)
+                                : Kernel::sceKernelClearEventFlag(ef, ~kImposeStatusBit);
+    Kernel::sceKernelCloseEventFlag(ef);
+    return ret < 0 ? ret : ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceShellCoreUtilSetPsStoreIconLayout() {
@@ -2420,6 +2458,9 @@ int PS4_SYSV_ABI sceShellCoreUtilSetUIStatus(u64 bits, u64 mask) {
     }
     const int set_ret = Kernel::sceKernelSetEventFlag(ef, bits & mask);
     Kernel::sceKernelCloseEventFlag(ef);
+    if (set_ret >= 0 && (mask & kImposeStatusBit) != 0) {
+        g_impose_overlaid.store((bits & kImposeStatusBit) != 0, std::memory_order_relaxed);
+    }
     return set_ret < 0 ? set_ret : ORBIS_OK;
 }
 
@@ -2634,7 +2675,8 @@ int PS4_SYSV_ABI sceSystemServiceChangeVceClock() {
 }
 
 int PS4_SYSV_ABI sceSystemServiceDisableMusicPlayer() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
+    LOG_DEBUG(Lib_SystemService, "called");
+    Libraries::AudioOut::SetMusicPlayerDisabled(true);
     return ORBIS_OK;
 }
 
@@ -3009,7 +3051,8 @@ s32 PS4_SYSV_ABI sceSystemServiceReceiveEvent(OrbisSystemServiceEvent* event) {
 }
 
 int PS4_SYSV_ABI sceSystemServiceReenableMusicPlayer() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
+    LOG_DEBUG(Lib_SystemService, "called");
+    Libraries::AudioOut::SetMusicPlayerDisabled(false);
     return ORBIS_OK;
 }
 

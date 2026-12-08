@@ -5,9 +5,11 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <ranges>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <fmt/format.h>
 
@@ -25,6 +27,7 @@
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/system/systemservice.h"
+#include "core/memory/dynlib.h"
 
 namespace Libraries::AppContent {
 
@@ -44,7 +47,14 @@ static std::array<AddContInfo, ORBIS_APP_CONTENT_INFO_LIST_MAX_SIZE> addcont_inf
 static s32 sdk_ver = 0;
 static s32 addcont_count = 0;
 static std::string title_id;
+static std::mutex g_app_content_mutex;
+static std::unordered_set<s32> g_initialized_pids;
 static bool is_initialized = false;
+
+static s32 CurrentAppContentPid() {
+    const auto* proc = Core::TryCurProc();
+    return proc ? proc->pid : 0;
+}
 // Folders searched for additional content: the game's own title ID plus the title IDs of any
 // services linked through SERVICE_ID_ADDCONT_ADD_1..7 in the game's param.sfo.
 static std::vector<std::filesystem::path> addon_paths;
@@ -500,13 +510,18 @@ static void LoadLicenses(std::string_view service_id, u32 service_label) {
 
 int PS4_SYSV_ABI sceAppContentInitialize(const OrbisAppContentInitParam* initParam,
                                          OrbisAppContentBootParam* bootParam) {
-    if (sdk_ver >= Common::ElfInfo::FW_150 && is_initialized) {
-        LOG_ERROR(Lib_AppContent, "Already initialized");
-        return ORBIS_APP_CONTENT_ERROR_BUSY;
+    const s32 pid = CurrentAppContentPid();
+    {
+        std::scoped_lock lock{g_app_content_mutex};
+        if (sdk_ver >= Common::ElfInfo::FW_150 && g_initialized_pids.contains(pid)) {
+            LOG_ERROR(Lib_AppContent, "Already initialized");
+            return ORBIS_APP_CONTENT_ERROR_BUSY;
+        }
+        g_initialized_pids.insert(pid);
+        is_initialized = true;
     }
 
-    LOG_WARNING(Lib_AppContent, "(DUMMY) called");
-    is_initialized = true;
+    LOG_WARNING(Lib_AppContent, "(DUMMY) called (pid={})", pid);
     auto* param_sfo = Common::Singleton<PSF>::Instance();
 
     const auto addons_dir = EmulatorSettings.GetAddonInstallDir();
@@ -693,6 +708,11 @@ int PS4_SYSV_ABI sceAppContentGetAddcontInfoListByIroTag() {
 int PS4_SYSV_ABI sceAppContentGetDownloadedStoreCountry() {
     LOG_ERROR(Lib_AppContent, "(STUBBED) called");
     return ORBIS_OK;
+}
+
+void CleanupProcessAppContent(s32 pid) {
+    std::scoped_lock lock{g_app_content_mutex};
+    g_initialized_pids.erase(pid);
 }
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {
