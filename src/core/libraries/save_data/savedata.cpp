@@ -356,12 +356,15 @@ static std::array<std::optional<SysMountSlot>, 16> g_sys_mount_slots;
 static Libraries::UserService::OrbisUserServiceUserId g_library_user_id = 0;
 
 static void initialize() {
+    const bool first_init = !g_initialized;
     g_initialized = true;
     g_game_serial = Common::Singleton<PSF>::Instance()
                         ->GetString("INSTALL_DIR_SAVEDATA")
                         .value_or(ElfInfo::Instance().GameSerial());
     g_fw_ver = ElfInfo::Instance().FirmwareVer();
-    Backup::StartThread();
+    if (first_init) {
+        Backup::StartThread();
+    }
 }
 
 // game_00other | game*other

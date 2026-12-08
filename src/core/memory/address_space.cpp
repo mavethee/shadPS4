@@ -13,6 +13,7 @@
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/memory.h"
 #include "core/memory/address_space.h"
+#include "core/memory/dmem_map.h"
 #include "core/memory/vm_map.h"
 
 #ifdef _WIN32
@@ -61,7 +62,9 @@ static constexpr u64 SystemReservedSize = SYSTEM_RESERVED_MAX - SYSTEM_RESERVED_
 static constexpr u64 UserSize = USER_MAX - USER_MIN + 1;
 
 // Required backing file size for mapping physical address space.
-static u64 BackingSize = ORBIS_KERNEL_TOTAL_MEM_DEV_PRO + ORBIS_KERNEL_FLEXIBLE_MEMORY_SIZE;
+static u64 BackingSize =
+    std::max<u64>(ORBIS_KERNEL_TOTAL_MEM_DEV_PRO + ORBIS_KERNEL_FLEXIBLE_MEMORY_SIZE,
+                  DmemManager::VSH_DMEM_BASE + DmemManager::VSH_DMEM_SIZE);
 
 #ifdef _WIN32
 

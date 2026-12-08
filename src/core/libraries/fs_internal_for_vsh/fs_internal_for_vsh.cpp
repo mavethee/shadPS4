@@ -178,6 +178,7 @@ s32 PS4_SYSV_ABI sceFsMountGamePkg(const OrbisFsMountGamePkgOpt* opt, const char
     }
 
     mnt->Mount(host_dir, *mp, /*read_only=*/true);
+    Core::FileSys::ClearVirtualPkgVerifyAllowance();
     LOG_INFO(Kernel_Fs, "sceFsMountGamePkg '{}' -> '{}' (host='{}', flags={:#x})", *pkg_path, *mp,
              host_dir.string(), opt->mount_flags);
     return ORBIS_OK;
