@@ -1741,6 +1741,10 @@ bool DynlibsInfo::ResolveLazyPlt(void* context) {
         return false;
     }
 
+    if (sx_bind.IsXLocked()) {
+        return false;
+    }
+
     std::scoped_lock lock{sx_bind};
     const auto caller = std::ranges::find_if(objects, [&](const LibraryInfo& object) {
         return instruction_address >= object.mapbase &&
