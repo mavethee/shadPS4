@@ -24,9 +24,11 @@
 #include "core/kernel/dynlib.h"
 #include "core/kernel/kernel.h"
 #include "core/kernel/nid.h"
+#include "core/kernel/process.h"
 #include "core/kernel/self.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/memory.h"
+#include "core/libraries/kernel/process.h"
 #include "core/libraries/kernel/threads.h"
 #include "core/libraries/sysmodule/sysmodule_internal.h"
 #include "core/signals.h"
@@ -34,7 +36,12 @@
 namespace Core {
 
 static constexpr u32 DynlibsInfoLegacySdk = 1U << 5;
-static constexpr u64 LazyPltMarker = 0xeffffffe00000000ULL;
+static constexpr u64 LazyPltMarkerPrefix = 0xefe0000000000000ULL;
+static constexpr u64 LazyPltMarkerMask = 0xfff0000000000000ULL;
+
+static constexpr u64 MakeLazyPltMarker(u32 lazy_plt_id, u32 plt_index) noexcept {
+    return LazyPltMarkerPrefix | (static_cast<u64>(lazy_plt_id & 0xfffffU) << 32) | plt_index;
+}
 static std::once_flag lazy_plt_handler_once;
 static std::mutex sx_subr_dynlib;
 static List<RelData> g_rel_data;
@@ -66,14 +73,30 @@ LibraryInfo::~LibraryInfo() {
     }
 }
 
-Proc& CurProc() {
-    static Proc process;
-    return process;
-}
-
-DynlibsInfo::DynlibsInfo() : p_vmspace{Memory::Instance()} {}
+DynlibsInfo::DynlibsInfo(Proc* owner) : p_vmspace{Memory::Instance()}, owner_proc{owner} {}
 
 DynlibsInfo::~DynlibsInfo() {
+    StopUnloadAll();
+}
+
+void DynlibsInfo::StopUnloadAll() {
+    std::scoped_lock lock{sx_bind};
+    pending_exec.reset();
+    libprogram = nullptr;
+    libkernel = nullptr;
+    libc_internal = nullptr;
+    obj_count = 0;
+    next_handle = 1;
+    next_lazy_plt_id = 1;
+    tls_max = 0;
+    tls_static_space = 0;
+    tls_last_offset = 0;
+    tls_last_size = 0;
+    tls_static_size = 0;
+    primary_tls_base = nullptr;
+    host_tls_allocs.clear();
+    tls_generation.store(1, std::memory_order_relaxed);
+    ClearHleImportOverrides();
     while (auto* entry = list_global.unlink_after(nullptr)) {
         delete entry;
     }
@@ -135,6 +158,10 @@ DynlibsInfo::PendingObject DynlibsInfo::ObjNew(std::string_view path) {
     obj->lib_path = std::string{path};
     obj->name = std::string{Basename(path)};
     obj->id = 0;
+    obj->lazy_plt_id = next_lazy_plt_id++;
+    if (next_lazy_plt_id > 0xfffffU) {
+        next_lazy_plt_id = 1;
+    }
     obj->memory = p_vmspace;
     return obj;
 }
@@ -252,7 +279,7 @@ static KernelError DynlibInitializePltGotEach(const LibraryInfo& obj) {
                 error = KernelError::NoExec;
                 break;
             }
-            const u64 lazy_binding_value = LazyPltMarker | i;
+            const u64 lazy_binding_value = MakeLazyPltMarker(obj.lazy_plt_id, static_cast<u32>(i));
             std::memcpy(reinterpret_cast<void*>(where), &lazy_binding_value,
                         sizeof(lazy_binding_value));
         }
@@ -353,16 +380,23 @@ void DynlibsInfo::AbortExec() {
     sym_zero = {};
     obj_count = sdk_version = bits = 0;
     next_handle = 1;
+    next_lazy_plt_id = 1;
     tls_max = 0;
     tls_last_offset = tls_last_size = tls_static_size = tls_static_space = 0;
-    p_vmspace->SetSdkVersion(0);
+    primary_tls_base = nullptr;
+    host_tls_allocs.clear();
+    tls_generation.store(1, std::memory_order_relaxed);
+    ClearHleImportOverrides();
+    if (!owner_proc || owner_proc->is_primary_process) {
+        p_vmspace->SetSdkVersion(0);
+    }
 }
 
 KernelError DynlibsInfo::ProcInitializeStep1(ExecImageParams& image, LibraryInfo*& object) {
     object = nullptr;
     std::call_once(lazy_plt_handler_once, [] {
         Signals::Instance()->RegisterAccessViolationHandler(
-            +[](void* context, void*) { return CurProc().p_dynlib.ResolveLazyPlt(context); }, 0);
+            +[](void* context, void*) { return CurProc().p_dynlib.ResolveLazyPlt(context); }, 1);
     });
     std::scoped_lock lock{sx_bind};
     if (libprogram || pending_exec || image.lib_path.empty()) {
@@ -454,7 +488,9 @@ void DynlibsInfo::CopyExecutableSdkVersion() {
                     reinterpret_cast<const void*>(libprogram->proc_param_virtual_addr + sdk_offset),
                     sizeof(sdk_version));
     }
-    libprogram->memory->SetSdkVersion(sdk_version);
+    if (!owner_proc || owner_proc->is_primary_process) {
+        libprogram->memory->SetSdkVersion(sdk_version);
+    }
 }
 
 KernelError DynlibsInfo::ProcInitializeStep3(const Libraries::HleModuleRegistry& hle_modules,
@@ -474,7 +510,8 @@ KernelError DynlibsInfo::ProcInitializeStep3(const Libraries::HleModuleRegistry&
         if (allow_lle) {
             std::scoped_lock lock{sx_bind};
             PreloadFlags flags = PreloadFlags::SkipCallerDir;
-            if (p_vmspace->GetVmMap().GetProcessBudget() == BudgetPtype::BigApp) {
+            if (!is_system_proc &&
+                p_vmspace->GetVmMap().GetProcessBudget() == BudgetPtype::BigApp) {
                 flags |= PreloadFlags::Wire;
             }
             object = PreloadPrxModules("/system/common/lib/" + std::string{name}, libprogram, flags,
@@ -517,25 +554,30 @@ KernelError DynlibsInfo::ProcInitializeStep3(const Libraries::HleModuleRegistry&
 
     LoadCustomModules();
 
-    for (const auto& entry : list_main) {
-        if (const KernelError error = BindHleImports(entry.obj->hle_definition);
-            error != KernelError::Ok) {
-            return error;
+    {
+        std::scoped_lock lock{sx_bind};
+        for (const auto& entry : list_main) {
+            if (const KernelError error = BindHleImports(entry.obj->hle_definition);
+                error != KernelError::Ok) {
+                return error;
+            }
+            ++entry.obj->ref_count;
+            if (entry.obj->dagmembers.begin() == entry.obj->dagmembers.end()) {
+                entry.obj->dagmembers.push_back(*new ObjListEntry{}).obj = entry.obj;
+            }
+            if (entry.obj->dldags.begin() == entry.obj->dldags.end()) {
+                entry.obj->dldags.push_back(*new ObjListEntry{}).obj = entry.obj;
+            }
+            entry.obj->rtld_flags |= RtldFlags::DagInited;
+            if (const auto error = DynlibInitializePltGotEach(*entry.obj);
+                error != KernelError::Ok) {
+                return error;
+            }
         }
-        ++entry.obj->ref_count;
-        if (entry.obj->dagmembers.begin() == entry.obj->dagmembers.end()) {
-            entry.obj->dagmembers.push_back(*new ObjListEntry{}).obj = entry.obj;
-        }
-        if (entry.obj->dldags.begin() == entry.obj->dldags.end()) {
-            entry.obj->dldags.push_back(*new ObjListEntry{}).obj = entry.obj;
-        }
-        if (const auto error = DynlibInitializePltGotEach(*entry.obj); error != KernelError::Ok) {
-            return error;
-        }
-    }
-    for (auto& obj : objects) {
-        if (&obj != libprogram && obj.id == 0) {
-            obj.id = AllocHandle();
+        for (auto& obj : objects) {
+            if (&obj != libprogram && obj.id == 0) {
+                obj.id = AllocHandle();
+            }
         }
     }
     for (const auto& entry : list_main) {
@@ -545,7 +587,13 @@ KernelError DynlibsInfo::ProcInitializeStep3(const Libraries::HleModuleRegistry&
 }
 
 void DynlibsInfo::LoadCustomModules() {
-    const std::string_view title_id = Common::ElfInfo::Instance().GameSerial();
+    const auto* proc = TryCurProc();
+    const std::string_view title_id = (proc != nullptr && !proc->cusa_name.empty())
+                                          ? std::string_view{proc->cusa_name}
+                                          : Common::ElfInfo::Instance().GameSerial();
+    if (title_id.empty()) {
+        return;
+    }
     const auto custom_module_directory =
         Common::FS::GetUserPath(Common::FS::PathType::CustomModulesDir) / title_id;
     std::error_code filesystem_error;
@@ -652,6 +700,15 @@ void DynlibsInfo::SetLoadPrxFlags(LibraryInfo& object, u32 flags) {
     }
 }
 
+static bool IsSystemModulePath(std::string_view module_path) {
+    const auto sandbox = std::string{"/"} + Libraries::Kernel::sceKernelGetFsSandboxRandomWord();
+    return module_path.starts_with("/system/") || module_path.starts_with("/system_ex/") ||
+           module_path.starts_with("/sys/") || module_path.starts_with(sandbox + "/common/lib/") ||
+           module_path.starts_with(sandbox + "/priv/lib/") ||
+           module_path.starts_with(sandbox + "/common_ex/lib/") ||
+           module_path.starts_with(sandbox + "/priv_ex/lib/");
+}
+
 LibraryInfo* DynlibsInfo::PreloadPrxModules(std::string_view requested_path, LibraryInfo* caller,
                                             PreloadFlags flags, bool relative, KernelError& error) {
     const bool absolute = requested_path.starts_with('/');
@@ -670,21 +727,40 @@ LibraryInfo* DynlibsInfo::PreloadPrxModules(std::string_view requested_path, Lib
     }
     if (!absolute && sdk_version >= Common::ElfInfo::FW_400) {
         const bool is_web_core = libprogram && libprogram->name.contains("web_core.elf");
-        const bool allowed =
+        const bool web_core_allowed =
             is_web_core &&
             (requested_path == "libScePigletv2VSH.sprx" || requested_path == "libSceSysCore.sprx" ||
              requested_path == "libSceVideoCoreServerInterface.sprx");
-        if (!allowed) {
+        const bool system_prx_allowed =
+            is_system_proc &&
+            (requested_path == "libSceAppInstUtil.prx" || requested_path == "libSceRegMgr.prx" ||
+             requested_path == "libSceNpCommon.prx" || requested_path == "libSceNpManager.prx" ||
+             requested_path == "libSceUserService.prx" ||
+             requested_path == "libSceLoginMgrServer.prx");
+        if (!web_core_allowed && !system_prx_allowed) {
             error = KernelError::NoEnt;
             return nullptr;
         }
     }
 
     std::string resolved_path;
+    auto* mounts = Common::Singleton<FileSys::MntPoints>::Instance();
+    bool need_system_search = !has_directory;
+    bool resolved_exists = false;
     if (has_directory) {
-        resolved_path = requested_path;
-    } else {
-        auto* mounts = Common::Singleton<FileSys::MntPoints>::Instance();
+        std::error_code ec;
+        const bool direct_exists =
+            (requested_path.starts_with('/') && mounts->Exists(requested_path)) ||
+            std::filesystem::is_regular_file(requested_path, ec);
+        if (direct_exists || !IsSystemModulePath(requested_path)) {
+            resolved_path = requested_path;
+            resolved_exists = direct_exists;
+        } else {
+            need_system_search = true;
+        }
+    }
+    if (need_system_search) {
+        const std::string_view search_name = requested_name;
         const auto try_path = [&](std::string_view candidate) {
             static constexpr size_t PathMax = 0x400;
             if (candidate.size() >= PathMax || !mounts->Exists(candidate)) {
@@ -695,19 +771,91 @@ LibraryInfo* DynlibsInfo::PreloadPrxModules(std::string_view requested_path, Lib
         };
 
         bool found = false;
-        if (False(flags & PreloadFlags::SkipCallerDir)) {
-            found = try_path(fmt::format("{}/{}", Dirname(caller->lib_path), requested_path));
+        if (!has_directory && False(flags & PreloadFlags::SkipCallerDir)) {
+            found = try_path(fmt::format("{}/{}", Dirname(caller->lib_path), search_name));
         }
         if (!found) {
-            found = try_path(fmt::format("/system/priv/lib/{}", requested_path));
+            found = try_path(fmt::format("/system/priv/lib/{}", search_name));
         }
         if (!found) {
-            found = try_path(fmt::format("/system/common/lib/{}", requested_path));
+            found = try_path(fmt::format("/system/common/lib/{}", search_name));
+        }
+        if (!found) {
+            found = try_path(fmt::format("/system_ex/priv_ex/lib/{}", search_name));
+        }
+        if (!found) {
+            found = try_path(fmt::format("/system_ex/common_ex/lib/{}", search_name));
+        }
+        if (!found && (is_system_proc || IsSystemModulePath(requested_path)) &&
+            search_name.ends_with(".prx")) {
+            const std::string_view stem = search_name.substr(0, search_name.size() - 4);
+            found = try_path(fmt::format("/system/priv/lib/{}.sprx", stem)) ||
+                    try_path(fmt::format("/system/common/lib/{}.sprx", stem)) ||
+                    try_path(fmt::format("/system_ex/priv_ex/lib/{}.sprx", stem)) ||
+                    try_path(fmt::format("/system_ex/common_ex/lib/{}.sprx", stem));
+        }
+        if (!found) {
+            std::error_code ec;
+            const auto& sys_dir = EmulatorSettings.GetSysModulesDir();
+            const auto rel = std::filesystem::path(search_name).filename();
+            const auto candidate = sys_dir / rel;
+            if (!rel.empty() && std::filesystem::is_regular_file(candidate, ec)) {
+                resolved_path = candidate.generic_string();
+                found = true;
+            } else if ((is_system_proc || IsSystemModulePath(requested_path)) &&
+                       search_name.ends_with(".prx")) {
+                const auto sprx_candidate =
+                    sys_dir /
+                    (std::string{search_name.substr(0, search_name.size() - 4)} + ".sprx");
+                if (std::filesystem::is_regular_file(sprx_candidate, ec)) {
+                    resolved_path = sprx_candidate.generic_string();
+                    found = true;
+                }
+            }
         }
         if (!found) {
             error = KernelError::NoEnt;
             return nullptr;
         }
+        resolved_exists = true;
+    }
+
+    const auto resolve_host_path = [mounts](std::string_view path) -> std::filesystem::path {
+        if (path.starts_with('/')) {
+            if (const auto host = mounts->GetHostPath(path); !host.empty()) {
+                return host;
+            }
+        }
+        return std::filesystem::path{path};
+    };
+    const std::filesystem::path resolved_host =
+        resolved_exists ? resolve_host_path(resolved_path) : std::filesystem::path{};
+
+    // Match by exact resolved path or equivalent existing host file so aliased mounts
+    // (/sys/* vs /system/*) reuse the loaded image while missing /app0/ probes still fail.
+    const auto existing = std::ranges::find_if(objects, [&](const LibraryInfo& candidate) {
+        if (&candidate == libprogram) {
+            return false;
+        }
+        if (candidate.lib_path == resolved_path) {
+            return true;
+        }
+        if (!resolved_exists || candidate.is_hle || resolved_host.empty()) {
+            return false;
+        }
+        const auto candidate_host = resolve_host_path(candidate.lib_path);
+        if (candidate_host.empty()) {
+            return false;
+        }
+        if (candidate_host == resolved_host) {
+            return true;
+        }
+        std::error_code eq_ec;
+        return std::filesystem::equivalent(candidate_host, resolved_host, eq_ec);
+    });
+    if (existing != objects.end()) {
+        error = KernelError::Ok;
+        return &*existing;
     }
 
     const bool wire = True(flags & PreloadFlags::Wire);
@@ -855,7 +1003,7 @@ KernelError DynlibsInfo::UnlinkPltRelocEach(LibraryInfo& obj, LibraryInfo& root)
         }
 
         const auto where = base + rela.rel_offset;
-        const u64 lazy_binding_value = LazyPltMarker | i;
+        const u64 lazy_binding_value = MakeLazyPltMarker(obj.lazy_plt_id, i);
         if (const auto error =
                 RelocateTextOrDataSegment(obj, &lazy_binding_value, where, sizeof(u64));
             error != KernelError::Ok) {
@@ -947,6 +1095,27 @@ void* DynlibsInfo::Dlsym(s32 handle, std::string_view name, bool encoded) {
 }
 
 KernelError DynlibsInfo::LoadNeededSharedObjects() {
+    auto find_loaded_by_name = [&](std::string_view name) -> LibraryInfo* {
+        const auto req_base = Basename(name);
+        for (auto& obj : objects) {
+            if (obj.lib_path == name || Basename(obj.lib_path) == req_base) {
+                return &obj;
+            }
+            for (const auto& alias : obj.names) {
+                if (alias.name == req_base) {
+                    return &obj;
+                }
+            }
+        }
+        return nullptr;
+    };
+    for (auto& obj : objects) {
+        for (auto& needed_entry : obj.needed) {
+            if (!needed_entry.obj && !needed_entry.name.empty()) {
+                needed_entry.obj = find_loaded_by_name(needed_entry.name);
+            }
+        }
+    }
     for (auto& obj : objects) {
         InitDag(obj, obj_count);
         RefDag(obj);
@@ -1305,7 +1474,7 @@ static const elf_symbol* SymLookObj(const SymLook& req, LibraryInfo& obj) {
 
 bool DynlibsInfo::LookupHleImportSymbol(std::string_view nid, std::string_view library,
                                         std::string_view module, u16 version, u8 symbol_type,
-                                        VAddr& out_addr) {
+                                        VAddr& out_addr, LibraryInfo** out_provider) {
     SymLook request{
         .refobj = nullptr,
         .name = nid,
@@ -1325,6 +1494,9 @@ bool DynlibsInfo::LookupHleImportSymbol(std::string_view nid, std::string_view l
         if (const auto* symbol = SymLookObj(request, provider)) {
             if (symbol->GetBind() != STB_WEAK) {
                 out_addr = provider.GetRelocBase() + symbol->st_value;
+                if (out_provider) {
+                    *out_provider = &provider;
+                }
                 return true;
             }
             if (!weak) {
@@ -1335,6 +1507,9 @@ bool DynlibsInfo::LookupHleImportSymbol(std::string_view nid, std::string_view l
     }
     if (weak) {
         out_addr = weak_provider->GetRelocBase() + weak->st_value;
+        if (out_provider) {
+            *out_provider = weak_provider;
+        }
         return true;
     }
     return false;
@@ -1441,7 +1616,12 @@ void* DynlibsInfo::DoDlsym(LibraryInfo& object, std::string_view name, bool enco
 
     if (encoded) {
         SymLook req{.refobj = &object, .name = name};
-        return search(req);
+        InitSymLookHash(req);
+        const auto* sym = SymLookObj(req, object);
+        if (!sym) {
+            return nullptr;
+        }
+        return reinterpret_cast<void*>(object.GetRelocBase() + sym->st_value);
     }
 
     const auto nid = Kernel::ComputeNidString(name);
@@ -1455,7 +1635,31 @@ void* DynlibsInfo::DoDlsym(LibraryInfo& object, std::string_view name, bool enco
         .module = module_name,
         .in_plt = false,
     };
-    return search(named);
+    if (void* found = search(named)) {
+        return found;
+    }
+    if (libname.empty()) {
+        for (const auto& lib_entry : object.lib_table) {
+            if (!lib_entry.exported) {
+                continue;
+            }
+            const auto candidate_lib = object.ObjGetStr(lib_entry.name_offset);
+            if (candidate_lib.empty() || candidate_lib == library_name) {
+                continue;
+            }
+            SymLook fallback{
+                .refobj = &object,
+                .name = nid,
+                .library = candidate_lib,
+                .module = module_name,
+                .in_plt = false,
+            };
+            if (void* found = search(fallback)) {
+                return found;
+            }
+        }
+    }
+    return nullptr;
 }
 
 SymDef DynlibsInfo::SymLookDefault(SymLook& req) {
@@ -1737,11 +1941,100 @@ bool DynlibsInfo::ResolveLazyPlt(void* context) {
         return false;
     }
     const auto instruction_address = reinterpret_cast<VAddr>(Common::GetRip(context));
-    if (instruction_address == 0 || instruction_address > std::numeric_limits<VAddr>::max() - 6) {
+    if (instruction_address == 0) {
         return false;
     }
 
+    auto slot_bounds_ok = [](const LibraryInfo& object, VAddr slot_address, bool& in_relro) {
+        const bool in_data = slot_address >= object.data_addr && object.data_size >= sizeof(u64) &&
+                             slot_address - object.data_addr <= object.data_size - sizeof(u64);
+        in_relro = object.relro_addr != 0 && object.relro_size >= sizeof(u64) &&
+                   slot_address >= object.relro_addr &&
+                   slot_address - object.relro_addr <= object.relro_size - sizeof(u64);
+        return in_data || in_relro;
+    };
+
+    auto resolve_slot = [&](LibraryInfo& object, u32 plt_index, VAddr slot_address, bool in_relro,
+                            bool update_rip) -> bool {
+        if (in_relro && (!object.memory ||
+                         object.memory->Protect(object.relro_addr, object.relro_size,
+                                                MemoryProt::CpuReadWrite) != KernelError::Ok)) {
+            return false;
+        }
+
+        const KernelError error = RelocJmpSlot(object, plt_index, true);
+        const KernelError protect_error =
+            in_relro
+                ? object.memory->Protect(object.relro_addr, object.relro_size, MemoryProt::CpuRead)
+                : KernelError::Ok;
+        if (error != KernelError::Ok || protect_error != KernelError::Ok) {
+            LOG_ERROR(Core_Linker, "Lazy PLT resolution failed for {} index {}: {}", object.name,
+                      plt_index, error != KernelError::Ok ? error : protect_error);
+            return false;
+        }
+
+        if (!update_rip) {
+            return true;
+        }
+        u64 resolved_target{};
+        std::memcpy(&resolved_target, reinterpret_cast<const void*>(slot_address),
+                    sizeof(resolved_target));
+        if (resolved_target == 0 || (resolved_target & LazyPltMarkerMask) == LazyPltMarkerPrefix) {
+            return false;
+        }
+        Common::SetRip(context, reinterpret_cast<void*>(resolved_target));
+        return true;
+    };
+
     std::scoped_lock lock{sx_bind};
+    // Rosetta 2 branches to the non-canonical PLT marker with RIP set to the marker itself.
+    if ((instruction_address & LazyPltMarkerMask) == LazyPltMarkerPrefix) {
+        const u32 marker_id = static_cast<u32>((instruction_address >> 32) & 0xfffffU);
+        const u32 plt_index = static_cast<u32>(instruction_address);
+        LibraryInfo* resolved_race_object{};
+        VAddr resolved_race_slot{};
+        for (auto& object : objects) {
+            if ((object.lazy_plt_id & 0xfffffU) != marker_id || !object.rel_data) {
+                continue;
+            }
+            const auto& rel = *object.rel_data;
+            if (!rel.jmp_relocation_table ||
+                plt_index >= rel.jmp_relocation_table_size / sizeof(elf_relocation)) {
+                continue;
+            }
+            const auto& rela = rel.jmp_relocation_table[plt_index];
+            if (rela.GetType() != R_X86_64_JUMP_SLOT ||
+                rela.rel_offset > std::numeric_limits<VAddr>::max() - object.relocbase) {
+                continue;
+            }
+            const VAddr slot_address = object.relocbase + rela.rel_offset;
+            bool in_relro = false;
+            if (!slot_bounds_ok(object, slot_address, in_relro)) {
+                continue;
+            }
+            u64 current_slot{};
+            std::memcpy(&current_slot, reinterpret_cast<const void*>(slot_address),
+                        sizeof(current_slot));
+            if (current_slot == instruction_address) {
+                return resolve_slot(object, plt_index, slot_address, in_relro, true);
+            }
+            if (current_slot != 0 && (current_slot & LazyPltMarkerMask) != LazyPltMarkerPrefix &&
+                !resolved_race_object) {
+                resolved_race_object = &object;
+                resolved_race_slot = current_slot;
+            }
+        }
+        if (resolved_race_object) {
+            Common::SetRip(context, reinterpret_cast<void*>(resolved_race_slot));
+            return true;
+        }
+        return false;
+    }
+
+    if (instruction_address > std::numeric_limits<VAddr>::max() - 6) {
+        return false;
+    }
+
     const auto caller = std::ranges::find_if(objects, [&](const LibraryInfo& object) {
         return instruction_address >= object.mapbase &&
                instruction_address - object.mapbase < object.text_size;
@@ -1770,22 +2063,15 @@ bool DynlibsInfo::ResolveLazyPlt(void* context) {
         return false;
     }
     const auto& rel = *object.rel_data;
-    const bool in_data = slot_address >= object.data_addr && object.data_size >= sizeof(u64) &&
-                         slot_address - object.data_addr <= object.data_size - sizeof(u64);
-    const bool in_relro = object.relro_addr != 0 && object.relro_size >= sizeof(u64) &&
-                          slot_address >= object.relro_addr &&
-                          slot_address - object.relro_addr <= object.relro_size - sizeof(u64);
-    if ((!in_data && !in_relro) || !rel.jmp_relocation_table) {
+    bool in_relro = false;
+    if (!slot_bounds_ok(object, slot_address, in_relro) || !rel.jmp_relocation_table) {
         return false;
     }
 
     u64 marker{};
     std::memcpy(&marker, reinterpret_cast<const void*>(slot_address), sizeof(marker));
-    if ((marker & 0xffffffff00000000ULL) != LazyPltMarker) {
-        return std::ranges::any_of(objects, [marker](const LibraryInfo& loaded) {
-            return loaded.text_size != 0 && marker >= loaded.mapbase &&
-                   marker - loaded.mapbase < loaded.text_size;
-        });
+    if ((marker & LazyPltMarkerMask) != LazyPltMarkerPrefix) {
+        return marker != 0;
     }
     const auto plt_index = static_cast<u32>(marker);
     if (plt_index >= rel.jmp_relocation_table_size / sizeof(elf_relocation)) {
@@ -1798,25 +2084,7 @@ bool DynlibsInfo::ResolveLazyPlt(void* context) {
         return false;
     }
 
-    if (in_relro &&
-        (!object.memory || object.memory->Protect(object.relro_addr, object.relro_size,
-                                                  MemoryProt::CpuReadWrite) != KernelError::Ok)) {
-        return false;
-    }
-
-    const KernelError error = RelocJmpSlot(object, plt_index, true);
-    const KernelError protect_error =
-        in_relro ? object.memory->Protect(object.relro_addr, object.relro_size, MemoryProt::CpuRead)
-                 : KernelError::Ok;
-    if (error != KernelError::Ok || protect_error != KernelError::Ok) {
-        LOG_ERROR(Core_Linker, "Lazy PLT resolution failed for {} index {}: {}", object.name,
-                  plt_index, error != KernelError::Ok ? error : protect_error);
-        return false;
-    }
-
-    const u32 relocation_index =
-        static_cast<u32>(rel.relocation_table_size / sizeof(elf_relocation)) + plt_index;
-    return object.TestReloBit(relocation_index);
+    return resolve_slot(object, plt_index, slot_address, in_relro, false);
 }
 
 static void DumpSymbols(const LibraryInfo& obj, const std::filesystem::path& directory) {
@@ -1874,10 +2142,17 @@ void DynlibsInfo::DebugDump() {
 }
 
 KernelError AcquirePerFileInfoObj(LibraryInfo& obj) {
+    std::string rel_key = obj.lib_path;
+    if (!rel_key.empty() && rel_key.front() == '/') {
+        auto* mounts = Common::Singleton<FileSys::MntPoints>::Instance();
+        if (const auto host = mounts->GetHostPath(rel_key); !host.empty()) {
+            rel_key = host.generic_string();
+        }
+    }
     std::scoped_lock lock{sx_subr_dynlib};
-    if (!obj.lib_path.empty()) {
+    if (!rel_key.empty()) {
         for (auto& entry : g_rel_data) {
-            if (entry.file_path == obj.lib_path) {
+            if (entry.file_path == rel_key) {
                 ++entry.refs;
                 obj.rel_data = &entry;
                 return KernelError::Ok;
@@ -1887,7 +2162,7 @@ KernelError AcquirePerFileInfoObj(LibraryInfo& obj) {
 
     auto rel_owner = std::make_unique<RelData>();
     auto& rel = *rel_owner;
-    rel.file_path = obj.lib_path;
+    rel.file_path = std::move(rel_key);
 
     for (const auto& phdr : obj.elf.GetProgramHeader()) {
         if (phdr.p_type == PT_DYNAMIC && phdr.p_filesz != 0) {
@@ -2510,13 +2785,6 @@ KernelError SysDynlibDlsym(Proc& process, s32 handle, const char* symbol, void**
     return KernelError::Ok;
 }
 
-static bool IsSystemModulePath(std::string_view module_path) {
-    const auto sandbox = std::string{"/"} + Libraries::Kernel::sceKernelGetFsSandboxRandomWord();
-    return module_path.starts_with("/system/") ||
-           module_path.starts_with(sandbox + "/common/lib/") ||
-           module_path.starts_with(sandbox + "/priv/lib/");
-}
-
 KernelError SysDynlibLoadPrx(Proc& process, const char* path, u32 flags, s32* handle) {
     auto& dl = process.p_dynlib;
     if (!dl.libprogram || !dl.libprogram->IsDynamic()) {
@@ -2546,7 +2814,9 @@ KernelError SysDynlibLoadPrx(Proc& process, const char* path, u32 flags, s32* ha
     bool allow_lle = !is_system;
 
     if (is_system) {
-        const auto& game_serial = Common::ElfInfo::Instance().GameSerial();
+        const std::string_view game_serial =
+            process.cusa_name.empty() ? std::string_view{Common::ElfInfo::Instance().GameSerial()}
+                                      : std::string_view{process.cusa_name};
         if (!game_serial.empty()) {
             const std::string override_guest_path =
                 fmt::format("/system/common/lib/{}/{}", game_serial, filename);
@@ -2556,12 +2826,22 @@ KernelError SysDynlibLoadPrx(Proc& process, const char* path, u32 flags, s32* ha
                 allow_lle = true;
             }
         }
-        allow_lle |= Libraries::IsSystemModuleLleAllowed(filename);
+        allow_lle |=
+            filename.ends_with(".dll.sprx") || Libraries::IsSystemModuleLleAllowed(filename);
+        if (process.process_type == Libraries::Kernel::ORBIS_KERNEL_PROCESS_TYPE_SYSTEM &&
+            (!Libraries::IsHleLibraryModule(filename) || filename == "libSceNpCommon.sprx" ||
+             filename == "libSceNpManager.sprx" || filename == "libSceUserService.sprx" ||
+             filename == "libSceLoginMgrServer.sprx")) {
+            allow_lle = true;
+        }
     }
 
     LibraryInfo* object{};
     const u32 load_flags =
-        flags | (dl.p_vmspace->GetVmMap().GetProcessBudget() == BudgetPtype::BigApp ? 1U : 0U);
+        flags |
+        (!dl.is_system_proc && dl.p_vmspace->GetVmMap().GetProcessBudget() == BudgetPtype::BigApp
+             ? 1U
+             : 0U);
     KernelError error = KernelError::NoEnt;
     if (allow_lle) {
         std::scoped_lock lock{dl.sx_bind};
@@ -2575,7 +2855,8 @@ KernelError SysDynlibLoadPrx(Proc& process, const char* path, u32 flags, s32* ha
         }
     }
     if (error == KernelError::NoEnt &&
-        (is_system || module_path.starts_with('/') || dl.sdk_version < Common::ElfInfo::FW_400)) {
+        (is_system || module_path.starts_with('/') || dl.sdk_version < Common::ElfInfo::FW_400 ||
+         Libraries::IsSystemModuleLleAllowed(filename))) {
         if (const auto* definition =
                 Libraries::FindOrRegisterHleModule(process.hle_modules, filename)) {
             if (is_system && allow_lle) {
@@ -2832,21 +3113,30 @@ KernelError SysGetProcTypeInfo(Proc& process, void* info) {
     }
 
     ProcTypeInfo result{.size = size, .ptype = -1, .pflags = 0};
-    switch (memory.GetVmMap().GetProcessBudget()) {
-    case BudgetPtype::BigApp:
-        result.ptype = 0;
-        break;
-    case BudgetPtype::System:
+    if (process.process_type == Libraries::Kernel::ORBIS_KERNEL_PROCESS_TYPE_SYSTEM) {
         result.ptype = 2;
-        break;
-    case BudgetPtype::Invalid:
-        break;
+    } else if (!process.is_primary_process) {
+        result.ptype = process.process_type;
+    } else {
+        switch (memory.GetVmMap().GetProcessBudget()) {
+        case BudgetPtype::BigApp:
+            result.ptype = 0;
+            break;
+        case BudgetPtype::System:
+            result.ptype = 2;
+            break;
+        case BudgetPtype::Invalid:
+            break;
+        }
     }
     std::memcpy(info, &result, sizeof(result));
     return KernelError::Ok;
 }
 
 static KernelError DmemProcessRelocated(Proc& process) {
+    if (!process.is_primary_process) {
+        return KernelError::Ok;
+    }
     auto& dl = process.p_dynlib;
     auto& memory = *dl.p_vmspace;
     const auto& executable = *dl.libprogram;
