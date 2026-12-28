@@ -96,6 +96,12 @@ bool IsEpoll(OrbisNetId id) {
 
 std::atomic<void (*)(int)> g_kernel_errno_hook{nullptr};
 
+void AbortIfTerminating() {
+    if (Kernel::IsCurrentProcessTerminating() && Kernel::g_curthread != nullptr) {
+        Kernel::PthreadTestCancel();
+    }
+}
+
 s32 SetErrno(int orbis_errno, const std::source_location where = std::source_location::current()) {
     g_net_errno = orbis_errno;
     if (const auto hook = g_kernel_errno_hook.load(std::memory_order_relaxed)) {
@@ -559,7 +565,9 @@ static OrbisNetId sceNetAcceptImpl(OrbisNetId s, OrbisNetSockaddr* addr, u32* pa
 }
 
 OrbisNetId PS4_SYSV_ABI sceNetAccept(OrbisNetId s, OrbisNetSockaddr* addr, u32* paddrlen) {
+    AbortIfTerminating();
     const OrbisNetId r = sceNetAcceptImpl(s, addr, paddrlen);
+    AbortIfTerminating();
     if (r >= 0) {
         LOG_DEBUG(Lib_Net, "s = {} -> new socket {}{}", s, r,
                   addr != nullptr && paddrlen != nullptr
@@ -1017,6 +1025,7 @@ s32 PS4_SYSV_ABI sceNetConfigWlanSetDeviceConfig() {
 }
 
 s32 PS4_SYSV_ABI sceNetConnect(OrbisNetId s, const OrbisNetSockaddr* addr, u32 addrlen) {
+    AbortIfTerminating();
     LOG_DEBUG(Lib_Net, "s = {}, addr = {}", s, FormatSockaddr(addr, addrlen));
     Core::Net::SocketInfo info{};
     if (const auto r = Core::Net::SocketGetInfo(s, &info); r.error != Error::Ok) {
@@ -1256,7 +1265,9 @@ static s32 sceNetEpollWaitImpl(OrbisNetId eid, OrbisNetEpollEvent* events, s32 m
 
 s32 PS4_SYSV_ABI sceNetEpollWait(OrbisNetId eid, OrbisNetEpollEvent* events, s32 maxevents,
                                  s32 timeout_us) {
+    AbortIfTerminating();
     const s32 r = sceNetEpollWaitImpl(eid, events, maxevents, timeout_us);
+    AbortIfTerminating();
     if (r > 0) {
         LOG_TRACE(Lib_Net, "eid = {}, timeout = {} us -> {} (first: id {} {})", eid, timeout_us, r,
                   events[0].ident, EpollEventsName(events[0].events));
@@ -2016,7 +2027,9 @@ static s32 sceNetRecvfromImpl(OrbisNetId s, void* buf, u64 len, s32 flags, Orbis
 
 s32 PS4_SYSV_ABI sceNetRecvfrom(OrbisNetId s, void* buf, u64 len, s32 flags, OrbisNetSockaddr* addr,
                                 u32* paddrlen) {
+    AbortIfTerminating();
     const s32 r = sceNetRecvfromImpl(s, buf, len, flags, addr, paddrlen);
+    AbortIfTerminating();
     if (r > 0) {
         CountTraffic(s, false, r);
         if (addr != nullptr && paddrlen != nullptr) {
@@ -2242,7 +2255,9 @@ static s32 sceNetSendmsgImpl(OrbisNetId s, const OrbisNetMsghdr* msg, s32 flags)
 }
 
 s32 PS4_SYSV_ABI sceNetSendmsg(OrbisNetId s, const OrbisNetMsghdr* msg, s32 flags) {
+    AbortIfTerminating();
     const s32 r = sceNetSendmsgImpl(s, msg, flags);
+    AbortIfTerminating();
     if (r > 0) {
         CountTraffic(s, true, r);
     }
@@ -2314,7 +2329,9 @@ static s32 sceNetSendtoImpl(OrbisNetId s, const void* buf, u64 len, s32 flags,
 
 s32 PS4_SYSV_ABI sceNetSendto(OrbisNetId s, const void* buf, u64 len, s32 flags,
                               const OrbisNetSockaddr* addr, u32 addrlen) {
+    AbortIfTerminating();
     const s32 r = sceNetSendtoImpl(s, buf, len, flags, addr, addrlen);
+    AbortIfTerminating();
     if (r > 0) {
         CountTraffic(s, true, r);
         NoteP2PPeer(s, true, addr, addrlen);
