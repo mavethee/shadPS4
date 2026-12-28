@@ -7,6 +7,7 @@
 #include "common/decoder.h"
 #include "common/signal_context.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
+#include "core/debug_state.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
 #include "core/libraries/kernel/threads/pthread.h"
@@ -18,6 +19,8 @@
 static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 #else
 #include <csignal>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <pthread.h>
 #ifdef ARCH_X86_64
 #include <Zydis/Formatter.h>
@@ -275,6 +278,32 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
             if (thread && thread->DispatchSignal(NativeToOrbisSignal(sig), info_p, context_p)) {
                 return;
             }
+            const auto& mc = context.uc_mcontext;
+            LOG_CRITICAL(Core,
+                         "Fault regs: rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rbx={:#x} rcx={:#x} "
+                         "rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r12={:#x} r13={:#x} "
+                         "r14={:#x} r15={:#x}",
+                         mc.mc_rip, mc.mc_rsp, mc.mc_rbp, mc.mc_rax, mc.mc_rbx, mc.mc_rcx,
+                         mc.mc_rdx, mc.mc_rsi, mc.mc_rdi, mc.mc_r8, mc.mc_r9, mc.mc_r12, mc.mc_r13,
+                         mc.mc_r14, mc.mc_r15);
+            if (thread != nullptr && thread->attr.stackaddr_attr != nullptr &&
+                thread->attr.stacksize_attr != 0) {
+                const uintptr_t stack_addr =
+                    reinterpret_cast<uintptr_t>(thread->attr.stackaddr_attr);
+                const uintptr_t stack_low = True(thread->attr.flags & PthreadAttrFlags::StackUser)
+                                                ? stack_addr
+                                                : (stack_addr >= 128_KB ? stack_addr - 128_KB : 0);
+                const uintptr_t stack_top = stack_addr + thread->attr.stacksize_attr;
+                LOG_CRITICAL(Core, "Fault thread stack: [{:#x}..{:#x}] (base={:#x}, size={:#x})",
+                             stack_low, stack_top, stack_addr, thread->attr.stacksize_attr);
+                if (mc.mc_rsp >= stack_low && mc.mc_rsp + 64 <= stack_top && (mc.mc_rsp & 7) == 0) {
+                    const auto* sp = reinterpret_cast<const u64*>(mc.mc_rsp);
+                    LOG_CRITICAL(Core,
+                                 "Fault stack[0..7]: {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} "
+                                 "{:#x}",
+                                 sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], sp[6], sp[7]);
+                }
+            }
             UNREACHABLE_MSG("Unhandled access violation at code address {}: {} address {}",
                             fmt::ptr(code_address),
                             is_write  ? "Write to"
@@ -295,10 +324,58 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
         if (thread && thread->DispatchSignal(NativeToOrbisSignal(sig), info_p, context_p)) {
             return;
         }
+        const auto& mc = context.uc_mcontext;
+        LOG_CRITICAL(Core,
+                     "Signal {} regs: rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rbx={:#x} "
+                     "rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x}",
+                     sig, mc.mc_rip, mc.mc_rsp, mc.mc_rbp, mc.mc_rax, mc.mc_rbx, mc.mc_rcx,
+                     mc.mc_rdx, mc.mc_rsi, mc.mc_rdi);
+        void* frames[32]{};
+        const int frame_count = backtrace(frames, 32);
+        for (int i = 0; i < frame_count; ++i) {
+            Dl_info dl{};
+            if (dladdr(frames[i], &dl) != 0 && dl.dli_sname != nullptr) {
+                const uintptr_t off = reinterpret_cast<uintptr_t>(frames[i]) -
+                                      reinterpret_cast<uintptr_t>(dl.dli_saddr);
+                LOG_CRITICAL(Core, "  #{:02d}: {} ({}+{:#x})", i, fmt::ptr(frames[i]), dl.dli_sname,
+                             off);
+            } else {
+                LOG_CRITICAL(Core, "  #{:02d}: {}", i, fmt::ptr(frames[i]));
+            }
+        }
 
         UNREACHABLE_MSG("Unhandled signal {} at code address {}", sig, fmt::ptr(code_address));
     }
     case SIGSLEEP: {
+#if !defined(__APPLE__)
+        auto* host_ctx = g_curhostthread;
+        if (host_ctx != nullptr && !DebugState.IsGuestThreadsPaused()) {
+            if (!host_ctx->suspend_requested.load(std::memory_order_acquire)) {
+                break;
+            }
+            const VAddr rip = context.uc_mcontext.mc_rip;
+            const VAddr guest_start = host_ctx->suspend_guest_start.load(std::memory_order_relaxed);
+            const VAddr guest_end = host_ctx->suspend_guest_end.load(std::memory_order_relaxed);
+            const bool in_guest = guest_end > guest_start && rip >= guest_start && rip < guest_end;
+            const bool in_safe_wait =
+                host_ctx->safe_suspend_depth.load(std::memory_order_acquire) > 0;
+            if (!in_guest && !in_safe_wait &&
+                !host_ctx->suspend_force.load(std::memory_order_acquire)) {
+                break;
+            }
+            host_ctx->suspended_context = context.uc_mcontext;
+            host_ctx->is_suspended_in_signal.store(true, std::memory_order_release);
+            sigset_t sigset;
+            sigemptyset(&sigset);
+            sigaddset(&sigset, SIGSLEEP);
+            while (host_ctx->suspend_requested.load(std::memory_order_acquire)) {
+                struct timespec ts{.tv_sec = 0, .tv_nsec = 1'000'000};
+                sigtimedwait(&sigset, nullptr, &ts);
+            }
+            host_ctx->is_suspended_in_signal.store(false, std::memory_order_release);
+            break;
+        }
+#endif
         if (thread) {
             thread->SuspendedContext() = context.uc_mcontext;
             thread->IsSuspendedInSignal() = true;
@@ -334,6 +411,7 @@ SignalDispatch::SignalDispatch() {
     action.sa_sigaction = SignalHandler;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, SIGUSR1);
 
     ASSERT_MSG(
         sigaction(SIGSEGV, &action, nullptr) == 0 && sigaction(SIGBUS, &action, nullptr) == 0 &&

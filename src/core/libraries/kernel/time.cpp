@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <ctime>
+#include <mutex>
 #include <thread>
 
 #include "common/assert.h"
@@ -12,6 +13,7 @@
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/kernel/posix_error.h"
 #include "core/libraries/kernel/process.h"
+#include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
 
@@ -77,6 +79,10 @@ static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTime
         return -1;
     }
     const auto duration = std::chrono::nanoseconds(rqtp->tv_sec * 1'000'000'000 + rqtp->tv_nsec);
+    if (IsCurrentProcessTerminating()) {
+        SetPosixErrno(EINTR);
+        return -1;
+    }
     std::chrono::nanoseconds remain;
     const auto uninterrupted = Common::AccurateSleep(duration, &remain, interruptible);
     if (rmtp) {
@@ -657,11 +663,14 @@ namespace Core {
 using namespace Libraries::Kernel;
 
 void InitializeGuestClock() {
-    Libraries::Kernel::clock = std::make_unique<Common::NativeClock>();
-    initial_host_uptime = Libraries::Kernel::clock->GetUptime();
-    initial_ptc = ReadGuestTsc();
-    network_boottime = std::chrono::system_clock::now();
-    initial_uptime = std::chrono::steady_clock::now();
+    static std::once_flag once;
+    std::call_once(once, [] {
+        Libraries::Kernel::clock = std::make_unique<Common::NativeClock>();
+        initial_host_uptime = Libraries::Kernel::clock->GetUptime();
+        initial_ptc = ReadGuestTsc();
+        network_boottime = std::chrono::system_clock::now();
+        initial_uptime = std::chrono::steady_clock::now();
+    });
 }
 
 u64 GetGuestProcessTime() {
