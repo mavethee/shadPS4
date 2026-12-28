@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2027 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #ifdef WIN32
@@ -12,11 +12,15 @@
 #include <unistd.h>
 #endif
 
+#include <cstring>
 #include <common/singleton.h>
+#include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/error_codes.h"
+#include "core/libraries/kernel/process.h"
 #include "core/libraries/libs.h"
+#include "core/libraries/net/net.h"
 #include "core/libraries/net/net_util.h"
 #include "core/libraries/network/net_ctl_codes.h"
 #include "core/libraries/network/netctl.h"
@@ -96,6 +100,9 @@ int PS4_SYSV_ABI sceNetCtlUnregisterCallbackV6() {
 }
 
 int PS4_SYSV_ABI sceNetCtlCheckCallback() {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
     netctl.CheckCallback();
     return ORBIS_OK;
 }
@@ -110,23 +117,47 @@ int PS4_SYSV_ABI sceNetCtlClearEventForLibIpcInt() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceNetCtlClearEventIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+int PS4_SYSV_ABI sceNetCtlClearEventIpcInt(int eventType) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    LOG_DEBUG(Lib_NetCtl, "eventType={}", eventType);
+    netctl.ClearIpcEvent(eventType);
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceNetCtlConnectConfIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+int PS4_SYSV_ABI sceNetCtlConnectConfIpcInt(const void* conf) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    LOG_DEBUG(Lib_NetCtl, "called");
+    if (conf == nullptr) {
+        return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
+    }
+    u64 conf_size = 0;
+    std::memcpy(&conf_size, conf, sizeof(conf_size));
+    if (conf_size != 0x5b8) {
+        return ORBIS_NET_CTL_ERROR_INVALID_CONF;
+    }
+    netctl.Connect();
     return ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceNetCtlConnectIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    LOG_DEBUG(Lib_NetCtl, "called");
+    netctl.Connect();
     return ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceNetCtlConnectWithRetryIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    LOG_DEBUG(Lib_NetCtl, "called");
+    netctl.Connect();
     return ORBIS_OK;
 }
 
@@ -136,7 +167,11 @@ int PS4_SYSV_ABI sceNetCtlDisableBandwidthManagementIpcInt() {
 }
 
 int PS4_SYSV_ABI sceNetCtlDisconnectIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    LOG_DEBUG(Lib_NetCtl, "called");
+    netctl.Disconnect();
     return ORBIS_OK;
 }
 
@@ -150,8 +185,15 @@ int PS4_SYSV_ABI sceNetCtlGetBandwidthInfoIpcInt() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceNetCtlGetEtherLinkMode() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+int PS4_SYSV_ABI sceNetCtlGetEtherLinkMode(u32* mode) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    if (mode == nullptr) {
+        return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
+    }
+    *mode = EmulatorSettings.IsConnectedToNetwork() ? 1U : 0U;
+    LOG_DEBUG(Lib_NetCtl, "mode={}", *mode);
     return ORBIS_OK;
 }
 
@@ -161,8 +203,15 @@ int PS4_SYSV_ABI sceNetCtlGetIfStat() {
 }
 
 int PS4_SYSV_ABI sceNetCtlGetInfo(int code, OrbisNetCtlInfo* info) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
     LOG_DEBUG(Lib_NetCtl, "code = {}", code);
-    if (!EmulatorSettings.IsConnectedToNetwork()) {
+    if (!info) {
+        return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
+    }
+    if (!EmulatorSettings.IsConnectedToNetwork() ||
+        netctl.GetState() != ORBIS_NET_CTL_STATE_IPOBTAINED) {
         return ORBIS_NET_CTL_ERROR_NOT_CONNECTED;
     }
 
@@ -184,14 +233,10 @@ int PS4_SYSV_ABI sceNetCtlGetInfo(int code, OrbisNetCtlInfo* info) {
                                                              : ORBIS_NET_CTL_LINK_DISCONNECTED;
         break;
     case ORBIS_NET_CTL_INFO_IP_ADDRESS: {
-        strcpy(info->ip_address,
-               "127.0.0.1"); // placeholder in case ip retrieval failed
-        auto success = netinfo->RetrieveIp();
-        if (success) {
-            strncpy(info->ip_address, netinfo->GetIp().data(), sizeof(info->ip_address));
-        } else {
-            LOG_WARNING(Lib_NetCtl, "local ip: failed to retrieve");
+        if (!netinfo->RetrieveIp()) {
+            return ORBIS_NET_CTL_ERROR_NOT_CONNECTED;
         }
+        strncpy(info->ip_address, netinfo->GetIp().c_str(), sizeof(info->ip_address));
         break;
     }
     case ORBIS_NET_CTL_INFO_NETMASK: {
@@ -220,13 +265,19 @@ int PS4_SYSV_ABI sceNetCtlGetInfo(int code, OrbisNetCtlInfo* info) {
         LOG_DEBUG(Lib_NetCtl, "http proxy config: {}", info->http_proxy_config);
         break;
     case ORBIS_NET_CTL_INFO_PRIMARY_DNS:
-        strcpy(info->primary_dns, "1.1.1.1");
-        LOG_DEBUG(Lib_NetCtl, "http primary dns: {}", info->primary_dns);
+    case ORBIS_NET_CTL_INFO_SECONDARY_DNS: {
+        const bool primary = code == ORBIS_NET_CTL_INFO_PRIMARY_DNS;
+        auto& address = primary ? info->primary_dns : info->secondary_dns;
+        std::array<u32, 2> servers{};
+        Net::sceNetGetDnsInfo(servers.data(), 0);
+        in_addr server{};
+        server.s_addr = servers[primary ? 0 : 1];
+        address[0] = '\0';
+        if (server.s_addr != 0) {
+            inet_ntop(AF_INET, &server, address, sizeof(address));
+        }
         break;
-    case ORBIS_NET_CTL_INFO_SECONDARY_DNS:
-        strcpy(info->secondary_dns, "1.1.1.1");
-        LOG_DEBUG(Lib_NetCtl, "http secondary dns: {}", info->secondary_dns);
-        break;
+    }
     case ORBIS_NET_CTL_INFO_HTTP_PROXY_SERVER:
         info->http_proxy_server[0] = '\0';
         LOG_DEBUG(Lib_NetCtl, "http proxy server: none");
@@ -237,6 +288,9 @@ int PS4_SYSV_ABI sceNetCtlGetInfo(int code, OrbisNetCtlInfo* info) {
         break;
     case ORBIS_NET_CTL_INFO_IP_CONFIG:
         info->ip_config = 1; // static
+        if (info->ip_config > 0xe && Core::GetGuestCompiledSdkVersion() < Common::ElfInfo::FW_400) {
+            info->ip_config = 1;
+        }
         LOG_DEBUG(Lib_NetCtl, "ip config: {}", info->ip_config);
         break;
     case ORBIS_NET_CTL_INFO_DHCP_HOSTNAME:
@@ -248,9 +302,8 @@ int PS4_SYSV_ABI sceNetCtlGetInfo(int code, OrbisNetCtlInfo* info) {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceNetCtlGetInfoIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceNetCtlGetInfoIpcInt(int code, OrbisNetCtlInfo* info) {
+    return sceNetCtlGetInfo(code, info);
 }
 
 int PS4_SYSV_ABI sceNetCtlGetInfoV6IpcInt() {
@@ -259,6 +312,9 @@ int PS4_SYSV_ABI sceNetCtlGetInfoV6IpcInt() {
 }
 
 int PS4_SYSV_ABI sceNetCtlGetNatInfo(OrbisNetCtlNatInfo* nat_info) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
     if (!nat_info) {
         return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
     }
@@ -285,8 +341,24 @@ int PS4_SYSV_ABI sceNetCtlGetNatInfo(OrbisNetCtlNatInfo* nat_info) {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceNetCtlGetNatInfoIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+int PS4_SYSV_ABI sceNetCtlGetNatInfoIpcInt(void* nat_info) {
+    if (!nat_info) {
+        return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
+    }
+    u32 size = 0;
+    std::memcpy(&size, nat_info, sizeof(size));
+    if (size != 0x44) {
+        return ORBIS_NET_CTL_ERROR_INVALID_SIZE;
+    }
+    std::memset(nat_info, 0, size);
+    OrbisNetCtlNatInfo base{};
+    base.size = sizeof(OrbisNetCtlNatInfo);
+    const int ret = sceNetCtlGetNatInfo(&base);
+    if (ret < 0) {
+        return ret;
+    }
+    base.size = size;
+    std::memcpy(nat_info, &base, sizeof(base));
     return ORBIS_OK;
 }
 
@@ -296,6 +368,9 @@ int PS4_SYSV_ABI sceNetCtlGetNetEvConfigInfoIpcInt() {
 }
 
 int PS4_SYSV_ABI sceNetCtlGetResult(int eventType, int* errorCode) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
     if (!errorCode) {
         return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
     }
@@ -304,8 +379,15 @@ int PS4_SYSV_ABI sceNetCtlGetResult(int eventType, int* errorCode) {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceNetCtlGetResultIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+int PS4_SYSV_ABI sceNetCtlGetResultIpcInt(int eventType, int* errorCode) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    if (!errorCode) {
+        return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
+    }
+    *errorCode = netctl.GetResult(eventType);
+    LOG_DEBUG(Lib_NetCtl, "eventType={}, errorCode={:#x}", eventType, *errorCode);
     return ORBIS_OK;
 }
 
@@ -340,22 +422,23 @@ int PS4_SYSV_ABI sceNetCtlGetScanInfoForSsidScanIpcInt() {
 }
 
 int PS4_SYSV_ABI sceNetCtlGetState(int* state) {
-    const auto connected = EmulatorSettings.IsConnectedToNetwork();
-    LOG_DEBUG(Lib_NetCtl, "connected = {}", connected);
-    const auto current_state =
-        connected ? ORBIS_NET_CTL_STATE_IPOBTAINED : ORBIS_NET_CTL_STATE_DISCONNECTED;
-    *state = current_state;
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    if (!state) {
+        return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
+    }
+    *state = netctl.GetState();
+    LOG_DEBUG(Lib_NetCtl, "state = {}", *state);
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceNetCtlGetState2IpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceNetCtlGetState2IpcInt(int* state) {
+    return sceNetCtlGetState(state);
 }
 
-int PS4_SYSV_ABI sceNetCtlGetStateIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceNetCtlGetStateIpcInt(int* state) {
+    return sceNetCtlGetState(state);
 }
 
 int PS4_SYSV_ABI sceNetCtlGetStateV6IpcInt() {
@@ -369,7 +452,7 @@ int PS4_SYSV_ABI sceNetCtlGetWifiType() {
 }
 
 int PS4_SYSV_ABI sceNetCtlInit() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+    netctl.Init();
     return ORBIS_OK;
 }
 
@@ -379,6 +462,9 @@ int PS4_SYSV_ABI sceNetCtlIsBandwidthManagementEnabledIpcInt() {
 }
 
 int PS4_SYSV_ABI sceNetCtlRegisterCallback(OrbisNetCtlCallback func, void* arg, int* cid) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
     if (!func || !cid) {
         return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
     }
@@ -396,8 +482,18 @@ int PS4_SYSV_ABI sceNetCtlRegisterCallbackForLibIpcInt() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceNetCtlRegisterCallbackIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
+int PS4_SYSV_ABI sceNetCtlRegisterCallbackIpcInt(OrbisNetCtlCallback func, void* arg, int* cid) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    if (!func || !cid) {
+        return ORBIS_NET_CTL_ERROR_INVALID_ADDR;
+    }
+    const s32 result = netctl.RegisterIpcCallback(func, arg);
+    if (result < 0) {
+        return result;
+    }
+    *cid = result;
     return ORBIS_OK;
 }
 
@@ -422,11 +518,13 @@ int PS4_SYSV_ABI sceNetCtlSetStunWithPaddingFlagIpcInt() {
 }
 
 int PS4_SYSV_ABI sceNetCtlTerm() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
     return ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceNetCtlUnregisterCallback(int cid) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
     return netctl.UnregisterCallback(cid);
 }
 
@@ -435,9 +533,11 @@ int PS4_SYSV_ABI sceNetCtlUnregisterCallbackForLibIpcInt() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceNetCtlUnregisterCallbackIpcInt() {
-    LOG_ERROR(Lib_NetCtl, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceNetCtlUnregisterCallbackIpcInt(int cid) {
+    if (!netctl.IsInitialized()) {
+        return ORBIS_NET_CTL_ERROR_NOT_INITIALIZED;
+    }
+    return netctl.UnregisterIpcCallback(cid);
 }
 
 int PS4_SYSV_ABI sceNetCtlUnregisterCallbackV6IpcInt() {

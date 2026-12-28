@@ -1,9 +1,10 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2027 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
 // error codes
+constexpr int ORBIS_NET_CTL_ERROR_NOT_INITIALIZED = 0x80412101;
 constexpr int ORBIS_NET_CTL_ERROR_CALLBACK_MAX = 0x80412103;
 constexpr int ORBIS_NET_CTL_ERROR_ID_NOT_FOUND = 0x80412104;
 constexpr int ORBIS_NET_CTL_ERROR_INVALID_ID = 0x80412105;
@@ -16,6 +17,7 @@ constexpr int ORBIS_NET_CTL_ERROR_DISCONNECT_REQ = 0x8041210E;
 constexpr int ORBIS_NET_CTL_ERROR_ETHERNET_PLUGOUT = 0x80412115;
 constexpr int ORBIS_NET_CTL_ERROR_WIFI_DEAUTHED = 0x80412116;
 constexpr int ORBIS_NET_CTL_ERROR_WIFI_BEACON_LOST = 0x80412117;
+constexpr int ORBIS_NET_CTL_ERROR_INVALID_CONF = 0x8041219e;
 
 // state codes
 constexpr int ORBIS_NET_CTL_STATE_DISCONNECTED = 0;
@@ -27,6 +29,14 @@ constexpr int ORBIS_NET_CTL_STATE_IPOBTAINED = 3;
 constexpr int ORBIS_NET_CTL_EVENT_TYPE_DISCONNECTED = 1;
 constexpr int ORBIS_SCE_NET_CTL_EVENT_TYPE_DISCONNECT_REQ_FINISHED = 2;
 constexpr int ORBIS_NET_CTL_EVENT_TYPE_IPOBTAINED = 3;
+
+// NetCtl IpcInt event types
+constexpr int ORBIS_NET_CTL_EVENT_TYPE_IPC_INT_DISCONNECTED = 1;
+constexpr int ORBIS_NET_CTL_EVENT_TYPE_IPC_INT_CONNECT_REQ_FINISHED = 2;
+constexpr int ORBIS_NET_CTL_EVENT_TYPE_IPC_INT_DISCONNECT_REQ_FINISHED = 3;
+constexpr int ORBIS_NET_CTL_EVENT_TYPE_IPC_INT_CONNECTING = 4;
+constexpr int ORBIS_NET_CTL_EVENT_TYPE_IPC_INT_IPOBTAINING = 5;
+constexpr int ORBIS_NET_CTL_EVENT_TYPE_IPC_INT_IPOBTAINED = 6;
 
 // get info codes
 // device
