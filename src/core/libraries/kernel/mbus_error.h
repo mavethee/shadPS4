@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: Copyright 2027 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include "common/types.h"
+
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_INVALID_USER = static_cast<s32>(0x809b0001U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_INVALID_DEVICE_TYPE = static_cast<s32>(0x809b0002U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_INVALID_INDEX = static_cast<s32>(0x809b0003U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_MEMORY = static_cast<s32>(0x809b0004U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_INVALID_DEVICE_ID = static_cast<s32>(0x809b0005U);
+constexpr s32 ORBIS_MBUS_ERROR_INVALID_BUS_ID = static_cast<s32>(0x809b0006U);
+constexpr s32 ORBIS_MBUS_ERROR_INVALID_HANDLE = static_cast<s32>(0x809b0007U);
+constexpr s32 ORBIS_MBUS_ERROR_INVALID_SYSTEM_ID = static_cast<s32>(0x809b0008U);
+constexpr s32 ORBIS_MBUS_ERROR_INVALID_REQUESTER = static_cast<s32>(0x809b0009U);
+constexpr s32 ORBIS_MBUS_ERROR_UNSUPPORTED_BY_DEVICE = static_cast<s32>(0x809b000aU);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_INVALID_STATE = static_cast<s32>(0x809b000bU);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_INVALID_PARAM = static_cast<s32>(0x809b0080U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_USER_NOT_LOGIN = static_cast<s32>(0x809b0081U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_USER_OVER_MAX = static_cast<s32>(0x809b0082U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_DRIVER_OVER_MAX = static_cast<s32>(0x809b0083U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_DEVICE_OVER_MAX = static_cast<s32>(0x809b0084U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_BUS_OVER_MAX = static_cast<s32>(0x809b0085U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_PORT_OVER_MAX = static_cast<s32>(0x809b0086U);
+constexpr s32 ORBIS_MBUS_ERROR_CLIENT_OVER_MAX = static_cast<s32>(0x809b0087U);
+constexpr s32 ORBIS_MBUS_ERROR_EVENT_RECEIVE_CANCELED = static_cast<s32>(0x809b0088U);
+constexpr s32 ORBIS_DEVICE_SERVICE_ERROR_INTERNAL = static_cast<s32>(0x809b00ffU);
