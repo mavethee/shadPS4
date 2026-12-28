@@ -141,6 +141,8 @@ s32 PS4_SYSV_ABI sceVideoOutAdjustColor(s32 handle, const SceVideoOutColorSettin
 // Internal system functions
 s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, void** unk);
 
+void WakeProcessVideoOut(s32 pid);
+void CleanupProcessVideoOut(s32 pid);
 void RegisterLib(HleModuleDefinition& module);
 
 } // namespace Libraries::VideoOut

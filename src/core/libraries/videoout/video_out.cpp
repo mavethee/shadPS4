@@ -6,6 +6,7 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
+#include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/system/userservice.h"
 #include "core/libraries/videoout/driver.h"
@@ -380,7 +381,9 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
 
     std::unique_lock lock{port->vo_mutex};
     const auto prev_counter = port->vblank_status.count;
-    port->vblank_cv.wait(lock, [&]() { return prev_counter != port->vblank_status.count; });
+    port->vblank_cv.wait(lock, [&]() {
+        return prev_counter != port->vblank_status.count || Kernel::IsCurrentProcessTerminating();
+    });
     return ORBIS_OK;
 }
 
@@ -463,6 +466,18 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitChangeBufferAttribute(s32 handle, s32 attribut
 s32 PS4_SYSV_ABI sceVideoOutSetWindowModeMargins(s32 handle, s32 top, s32 bottom) {
     LOG_ERROR(Lib_VideoOut, "(STUBBED) called top = {}, bottom = {}", top, bottom);
     return ORBIS_OK;
+}
+
+void WakeProcessVideoOut(s32 pid) {
+    if (driver) {
+        driver->WakeProcessPorts(pid);
+    }
+}
+
+void CleanupProcessVideoOut(s32 pid) {
+    if (driver) {
+        driver->CloseProcessPorts(pid);
+    }
 }
 
 void RegisterLib(HleModuleDefinition& module) {

@@ -6,6 +6,7 @@
 #include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
+#include "core/kernel/process.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/videoout/driver.h"
 #include "core/libraries/videoout/videoout_error.h"
@@ -54,6 +55,8 @@ int VideoOutDriver::Open(const ServiceThreadParams* params) {
     if (main_port.is_open) {
         return ORBIS_VIDEO_OUT_ERROR_RESOURCE_BUSY;
     }
+    const auto* cur_proc = Core::TryCurProc();
+    main_port.owner_pid = cur_proc ? cur_proc->pid : 0;
     main_port.is_open = true;
     liverpool->SetVoPort(&main_port);
     return 1;
@@ -64,6 +67,7 @@ void VideoOutDriver::Close(s32 handle) {
 
     // Mark as closed
     main_port.is_open = false;
+    main_port.owner_pid = 0;
     main_port.flip_rate = 0;
     main_port.prev_index = -1;
 
@@ -96,6 +100,21 @@ void VideoOutDriver::Close(s32 handle) {
         }
     }
     main_port.vblank_events.clear();
+    main_port.vblank_cv.notify_all();
+    main_port.vo_cv.notify_all();
+}
+
+void VideoOutDriver::WakeProcessPorts(s32 pid) {
+    if (main_port.owner_pid == pid) {
+        main_port.vblank_cv.notify_all();
+        main_port.vo_cv.notify_all();
+    }
+}
+
+void VideoOutDriver::CloseProcessPorts(s32 pid) {
+    if (main_port.is_open && main_port.owner_pid == pid) {
+        Close(1);
+    }
 }
 
 VideoOutPort* VideoOutDriver::GetPort(int handle) {

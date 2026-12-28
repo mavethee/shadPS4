@@ -11,6 +11,7 @@
 #include <shared_mutex>
 #include <stop_token>
 #include <thread>
+#include <unordered_map>
 #include <fmt/format.h>
 #include <magic_enum/magic_enum.hpp>
 
@@ -18,6 +19,7 @@
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
+#include "core/kernel/process.h"
 #include "core/libraries/audio/audioout.h"
 #include "core/libraries/audio/audioout_backend.h"
 #include "core/libraries/audio/audioout_error.h"
@@ -30,6 +32,14 @@
 
 namespace Libraries::AudioOut {
 
+struct ProcessAudioState {
+    bool initialized = false;
+    std::array<std::shared_ptr<PortOut>, ORBIS_AUDIO_OUT_NUM_PORTS> ports{};
+};
+
+static std::unordered_map<s32, ProcessAudioState> g_process_states{};
+static std::shared_mutex g_process_states_mutex;
+
 struct LibkernelImports {
     Symbol<&Kernel::posix_pthread_attr_destroy, "zHchY8ft5pk"> posix_pthread_attr_destroy;
     Symbol<&Kernel::posix_pthread_attr_init, "wtkt-teR1so"> posix_pthread_attr_init;
@@ -40,14 +50,18 @@ struct LibkernelImports {
 
 static const LibkernelImports* g_libkernel{};
 static constexpr size_t OutputThreadStackSize = 1_MB;
-
-// Port table with shared_ptr - use std::shared_mutex for RW locking
-std::array<std::shared_ptr<PortOut>, ORBIS_AUDIO_OUT_NUM_PORTS> port_table{};
-std::shared_mutex port_table_mutex;
 std::mutex port_allocation_mutex;
 
 static std::unique_ptr<AudioOutBackend> audio;
-static std::atomic<int> lazy_init{0};
+
+static bool IsAudioInitialized(s32 pid) {
+    if (audio == nullptr) {
+        return false;
+    }
+    std::shared_lock read_lock{g_process_states_mutex};
+    const auto it = g_process_states.find(pid);
+    return it != g_process_states.end() && it->second.initialized;
+}
 
 // Mastering library state.
 struct MasteringState {
@@ -181,16 +195,20 @@ static bool IsValidHandlePortType(s32 handle) {
            port_type == 127;
 }
 
-static int AllocatePort(OrbisAudioOutPort type) {
+static int AllocatePort(s32 pid, OrbisAudioOutPort type) {
     int range_idx = GetPortRange(type);
     if (range_idx < 0) {
         return -1;
     }
 
     const auto& range = port_ranges[range_idx];
+    std::shared_lock read_lock{g_process_states_mutex};
+    const auto it = g_process_states.find(pid);
+    if (it == g_process_states.end()) {
+        return -1;
+    }
     for (int i = range.start; i <= range.end; i++) {
-        std::shared_lock read_lock{port_table_mutex};
-        if (!port_table[i]) {
+        if (!it->second.ports[i]) {
             return i;
         }
     }
@@ -198,16 +216,18 @@ static int AllocatePort(OrbisAudioOutPort type) {
 }
 
 void AdjustVol() {
-    if (lazy_init.load(std::memory_order_relaxed) == 0 && audio == nullptr) {
+    if (audio == nullptr) {
         return;
     }
 
-    std::shared_lock read_lock{port_table_mutex};
-    for (int i = 0; i < ORBIS_AUDIO_OUT_NUM_PORTS; i++) {
-        if (auto port = port_table[i]) {
-            std::unique_lock lock{port->mutex, std::try_to_lock};
-            if (lock.owns_lock()) {
-                port->impl->SetVolume(port->volume);
+    std::shared_lock read_lock{g_process_states_mutex};
+    for (const auto& [pid, state] : g_process_states) {
+        for (int i = 0; i < ORBIS_AUDIO_OUT_NUM_PORTS; i++) {
+            if (auto port = state.ports[i]) {
+                std::unique_lock lock{port->mutex, std::try_to_lock};
+                if (lock.owns_lock()) {
+                    port->impl->SetVolume(port->volume);
+                }
             }
         }
     }
@@ -377,16 +397,21 @@ static void AudioOutputThread(std::shared_ptr<PortOut> port, const std::stop_tok
 s32 PS4_SYSV_ABI sceAudioOutInit() {
     LOG_TRACE(Lib_AudioOut, "called");
 
-    int expected = 0;
-    if (!lazy_init.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+    const s32 pid = Core::CurProc().pid;
+    std::unique_lock alloc_lock{port_allocation_mutex};
+    std::unique_lock write_lock{g_process_states_mutex};
+    auto& state = g_process_states[pid];
+    if (state.initialized) {
         return ORBIS_AUDIO_OUT_ERROR_ALREADY_INIT;
     }
-
-    if (EmulatorSettings.GetAudioBackend() == AudioBackend::OpenAL) {
-        audio = std::make_unique<OpenALAudioOut>();
-    } else {
-        audio = std::make_unique<SDLAudioOut>();
+    if (audio == nullptr) {
+        if (EmulatorSettings.GetAudioBackend() == AudioBackend::OpenAL) {
+            audio = std::make_unique<OpenALAudioOut>();
+        } else {
+            audio = std::make_unique<SDLAudioOut>();
+        }
     }
+    state.initialized = true;
 
     LOG_INFO(Lib_AudioOut, "Audio system initialized");
     return ORBIS_OK;
@@ -405,7 +430,8 @@ s32 PS4_SYSV_ABI sceAudioOutOpen(UserService::OrbisUserServiceUserId user_id,
              magic_enum::enum_name(param_type.attributes.Value()),
              static_cast<u32>(param_type.attributes.Value()));
 
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    const s32 pid = Core::CurProc().pid;
+    if (!IsAudioInitialized(pid)) {
         LOG_ERROR(Lib_AudioOut, "Audio out not initialized");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -483,7 +509,7 @@ s32 PS4_SYSV_ABI sceAudioOutOpen(UserService::OrbisUserServiceUserId user_id,
     std::unique_lock lock{port_allocation_mutex};
 
     // Allocate port
-    int port_id = AllocatePort(port_type);
+    int port_id = AllocatePort(pid, port_type);
     if (port_id < 0) {
         LOG_ERROR(Lib_AudioOut, "Error allocated port");
         return ORBIS_AUDIO_OUT_ERROR_PORT_FULL;
@@ -495,6 +521,7 @@ s32 PS4_SYSV_ABI sceAudioOutOpen(UserService::OrbisUserServiceUserId user_id,
         port = std::make_shared<PortOut>();
 
         port->userId = user_id;
+        port->owner_pid = pid;
         port->type = static_cast<OrbisAudioOutPort>(_type);
         port->format_info = GetFormatInfo(param_type.data_format.Value());
         port->sample_rate = sample_rate;
@@ -563,8 +590,8 @@ s32 PS4_SYSV_ABI sceAudioOutOpen(UserService::OrbisUserServiceUserId user_id,
     }
 
     {
-        std::unique_lock write_lock{port_table_mutex};
-        port_table[port_id] = port;
+        std::unique_lock write_lock{g_process_states_mutex};
+        g_process_states[pid].ports[port_id] = port;
     }
 
     // Create handle
@@ -574,8 +601,50 @@ s32 PS4_SYSV_ABI sceAudioOutOpen(UserService::OrbisUserServiceUserId user_id,
     return handle;
 }
 
+static void StopAndReleasePort(PortOut& port, bool process_cleanup = false) {
+    {
+        std::unique_lock port_lock{port.mutex};
+        port.closing = true;
+        port.output_ready = false;
+    }
+    port.output_cv.notify_all();
+
+    if (port.output_thread) {
+        port.output_thread_stop.request_stop();
+        if (!process_cleanup && Kernel::g_curthread != nullptr &&
+            !Kernel::IsCurrentProcessTerminating()) {
+            g_libkernel->posix_pthread_join(port.output_thread, nullptr);
+        } else {
+            auto target_ctx = port.output_thread->GetHostContextShared();
+            if (target_ctx != nullptr) {
+                std::unique_lock wait_lock{target_ctx->join_wait_mutex};
+                target_ctx->join_wait_cv.wait(wait_lock, [&] {
+                    return port.output_thread->tid.load(std::memory_order_acquire) ==
+                           Kernel::TidTerminated;
+                });
+                if (target_ctx->native_thr) {
+                    target_ctx->native_thr->Join();
+                    target_ctx->native_thr.reset();
+                }
+                std::scoped_lock lk{port.output_thread->GetLock()};
+                port.output_thread->flags |= Kernel::ThreadFlags::Detached;
+            }
+        }
+        port.output_thread = nullptr;
+    }
+    if (port.output_thread_stack) {
+        Kernel::FreeSystemStack(port.output_thread_stack, OutputThreadStackSize);
+        port.output_thread_stack = nullptr;
+    }
+
+    std::unique_lock port_lock{port.mutex};
+    std::free(port.output_buffer);
+    port.output_buffer = nullptr;
+}
+
 static s32 ClosePort(s32 handle, bool force) {
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    const s32 pid = Core::CurProc().pid;
+    if (!IsAudioInitialized(pid)) {
         LOG_ERROR(Lib_AudioOut, "Audio out not initialized");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -603,8 +672,10 @@ static s32 ClosePort(s32 handle, bool force) {
 
     std::shared_ptr<PortOut> port;
     {
-        std::shared_lock read_lock{port_table_mutex};
-        port = port_table[port_id];
+        std::shared_lock read_lock{g_process_states_mutex};
+        if (const auto it = g_process_states.find(pid); it != g_process_states.end()) {
+            port = it->second.ports[port_id];
+        }
     }
 
     if (!port) {
@@ -624,26 +695,13 @@ static s32 ClosePort(s32 handle, bool force) {
     port->output_cv.notify_all();
 
     {
-        std::unique_lock write_lock{port_table_mutex};
-        port_table[port_id].reset();
+        std::unique_lock write_lock{g_process_states_mutex};
+        if (const auto it = g_process_states.find(pid); it != g_process_states.end()) {
+            it->second.ports[port_id].reset();
+        }
     }
 
-    // Stop the output thread.
-    if (port->output_thread) {
-        port->output_thread_stop.request_stop();
-        g_libkernel->posix_pthread_join(port->output_thread, nullptr);
-        port->output_thread = nullptr;
-    }
-    if (port->output_thread_stack) {
-        Kernel::FreeSystemStack(port->output_thread_stack, OutputThreadStackSize);
-        port->output_thread_stack = nullptr;
-    }
-
-    {
-        std::unique_lock port_lock{port->mutex};
-        std::free(port->output_buffer);
-        port->output_buffer = nullptr;
-    }
+    StopAndReleasePort(*port);
 
     LOG_DEBUG(Lib_AudioOut, "Closed audio port {}", port_id);
     return ORBIS_OK;
@@ -660,7 +718,8 @@ s32 ForceClosePort(s32 handle) {
 }
 
 s32 PS4_SYSV_ABI sceAudioOutGetLastOutputTime(s32 handle, u64* output_time) {
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    const s32 pid = Core::CurProc().pid;
+    if (!IsAudioInitialized(pid)) {
         LOG_ERROR(Lib_AudioOut, "audio is not init");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -683,8 +742,10 @@ s32 PS4_SYSV_ABI sceAudioOutGetLastOutputTime(s32 handle, u64* output_time) {
 
     std::shared_ptr<PortOut> port;
     {
-        std::shared_lock read_lock{port_table_mutex};
-        port = port_table[port_id];
+        std::shared_lock read_lock{g_process_states_mutex};
+        if (const auto it = g_process_states.find(pid); it != g_process_states.end()) {
+            port = it->second.ports[port_id];
+        }
     }
 
     if (!port) {
@@ -699,7 +760,8 @@ s32 PS4_SYSV_ABI sceAudioOutGetLastOutputTime(s32 handle, u64* output_time) {
 }
 
 s32 PS4_SYSV_ABI sceAudioOutGetPortState(s32 handle, OrbisAudioOutPortState* state) {
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    const s32 pid = Core::CurProc().pid;
+    if (!IsAudioInitialized(pid)) {
         LOG_ERROR(Lib_AudioOut, "audio is not init");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -722,8 +784,10 @@ s32 PS4_SYSV_ABI sceAudioOutGetPortState(s32 handle, OrbisAudioOutPortState* sta
 
     std::shared_ptr<PortOut> port;
     {
-        std::shared_lock read_lock{port_table_mutex};
-        port = port_table[port_id];
+        std::shared_lock read_lock{g_process_states_mutex};
+        if (const auto it = g_process_states.find(pid); it != g_process_states.end()) {
+            port = it->second.ports[port_id];
+        }
     }
 
     if (!port) {
@@ -804,7 +868,8 @@ s32 PS4_SYSV_ABI sceAudioOutGetPortState(s32 handle, OrbisAudioOutPortState* sta
 s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
     LOG_TRACE(Lib_AudioOut, "called, handle={:#x}, ptr={}", handle, fmt::ptr(ptr));
 
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    const s32 pid = Core::CurProc().pid;
+    if (!IsAudioInitialized(pid)) {
         LOG_ERROR(Lib_AudioOut, "audio is not init");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -830,8 +895,10 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
 
     std::shared_ptr<PortOut> port;
     {
-        std::shared_lock read_lock{port_table_mutex};
-        port = port_table[port_id];
+        std::shared_lock read_lock{g_process_states_mutex};
+        if (const auto it = g_process_states.find(pid); it != g_process_states.end()) {
+            port = it->second.ports[port_id];
+        }
     }
 
     if (!port) {
@@ -871,7 +938,8 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
     } else {
         LOG_TRACE(Lib_AudioOut, "called, param=nullptr, num={}", num);
     }
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    const s32 pid = Core::CurProc().pid;
+    if (!IsAudioInitialized(pid)) {
         LOG_ERROR(Lib_AudioOut, "audio is not init");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -894,7 +962,11 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
     u32 buffer_frames = 0;
 
     {
-        std::shared_lock read_lock{port_table_mutex};
+        std::shared_lock read_lock{g_process_states_mutex};
+        const auto it = g_process_states.find(pid);
+        if (it == g_process_states.end()) {
+            return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
+        }
 
         for (u32 i = 0; i < num; i++) {
             int port_id = GetPortId(param[i].handle);
@@ -925,7 +997,7 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
             }
 
             // Get port
-            auto port = port_table[port_id];
+            auto port = it->second.ports[port_id];
             if (!port) {
                 LOG_ERROR(Lib_AudioOut, "Port not opened {}", port_id);
                 return ORBIS_AUDIO_OUT_ERROR_NOT_OPENED;
@@ -969,7 +1041,8 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
 }
 
 s32 PS4_SYSV_ABI sceAudioOutSetVolume(s32 handle, s32 flag, s32* vol) {
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    const s32 pid = Core::CurProc().pid;
+    if (!IsAudioInitialized(pid)) {
         LOG_ERROR(Lib_AudioOut, "audio is not init");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -998,11 +1071,12 @@ s32 PS4_SYSV_ABI sceAudioOutSetVolume(s32 handle, s32 flag, s32* vol) {
         return ORBIS_AUDIO_OUT_ERROR_INVALID_POINTER;
     }
 
-    // Get port with shared lock (read-only access to table)
     std::shared_ptr<PortOut> port;
     {
-        std::shared_lock read_lock{port_table_mutex};
-        port = port_table[port_id];
+        std::shared_lock read_lock{g_process_states_mutex};
+        if (const auto it = g_process_states.find(pid); it != g_process_states.end()) {
+            port = it->second.ports[port_id];
+        }
     }
 
     if (!port) {
@@ -1049,7 +1123,8 @@ s32 PS4_SYSV_ABI sceAudioOutSetVolume(s32 handle, s32 flag, s32* vol) {
 
 s32 PS4_SYSV_ABI sceAudioOutSetMixLevelPadSpk(s32 handle, s32 mixLevel) {
     LOG_INFO(Lib_AudioOut, "called, handle = {:#x}, mixLevel = {}", handle, mixLevel);
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    const s32 pid = Core::CurProc().pid;
+    if (!IsAudioInitialized(pid)) {
         LOG_ERROR(Lib_AudioOut, "audio is not init");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -1072,8 +1147,10 @@ s32 PS4_SYSV_ABI sceAudioOutSetMixLevelPadSpk(s32 handle, s32 mixLevel) {
 
     std::shared_ptr<PortOut> port;
     {
-        std::shared_lock read_lock{port_table_mutex};
-        port = port_table[port_id];
+        std::shared_lock read_lock{g_process_states_mutex};
+        if (const auto it = g_process_states.find(pid); it != g_process_states.end()) {
+            port = it->second.ports[port_id];
+        }
     }
 
     if (!port) {
@@ -1089,7 +1166,7 @@ s32 PS4_SYSV_ABI sceAudioOutSetMixLevelPadSpk(s32 handle, s32 mixLevel) {
 }
 
 s32 PS4_SYSV_ABI sceAudioOutGetSystemState(OrbisAudioOutSystemState* state) {
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    if (!IsAudioInitialized(Core::CurProc().pid)) {
         LOG_ERROR(Lib_AudioOut, "audio is not init");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -1272,10 +1349,13 @@ s32 PS4_SYSV_ABI sceAudioOutMasteringGetState(OrbisAudioOutMasteringStatesHeader
     limiter.descriptor.size = sizeof(OrbisAudioOutMasteringLimiterStates);
     std::fill(std::begin(limiter.gainPeak), std::end(limiter.gainPeak), 1.0f);
 
-    std::array<std::shared_ptr<PortOut>, ORBIS_AUDIO_OUT_NUM_PORTS> ports;
+    std::array<std::shared_ptr<PortOut>, ORBIS_AUDIO_OUT_NUM_PORTS> ports{};
     {
-        std::shared_lock read_lock{port_table_mutex};
-        ports = port_table;
+        std::shared_lock read_lock{g_process_states_mutex};
+        if (const auto it = g_process_states.find(Core::CurProc().pid);
+            it != g_process_states.end()) {
+            ports = it->second.ports;
+        }
     }
     for (const auto& port : ports) {
         if (!port || !IsMasteredPort(port->type)) {
@@ -1526,7 +1606,7 @@ s32 PS4_SYSV_ABI sceAudioOutSetSystemDebugState(OrbisAudioOutSystemDebugStateEle
     LOG_INFO(Lib_AudioOut, "called, element = {}, param = {}", static_cast<u32>(element),
              fmt::ptr(param));
 
-    if (lazy_init.load(std::memory_order_relaxed) == 0 || audio == nullptr) {
+    if (!IsAudioInitialized(Core::CurProc().pid)) {
         LOG_ERROR(Lib_AudioOut, "audio is not init");
         return ORBIS_AUDIO_OUT_ERROR_NOT_INIT;
     }
@@ -1548,6 +1628,49 @@ s32 PS4_SYSV_ABI sceAudioOutSetSystemDebugState(OrbisAudioOutSystemDebugStateEle
 
     loudness_measurement.store(param->value, std::memory_order_relaxed);
     return ORBIS_OK;
+}
+
+void WakeProcessAudioOut(s32 pid) {
+    std::array<std::shared_ptr<PortOut>, ORBIS_AUDIO_OUT_NUM_PORTS> ports_to_wake{};
+    {
+        std::shared_lock read_lock{g_process_states_mutex};
+        const auto it = g_process_states.find(pid);
+        if (it == g_process_states.end()) {
+            return;
+        }
+        ports_to_wake = it->second.ports;
+    }
+    for (auto& port : ports_to_wake) {
+        if (!port) {
+            continue;
+        }
+        {
+            std::unique_lock port_lock{port->mutex};
+            port->closing = true;
+            port->output_ready = false;
+        }
+        port->output_thread_stop.request_stop();
+        port->output_cv.notify_all();
+    }
+}
+
+void CleanupProcessAudioOut(s32 pid) {
+    std::array<std::shared_ptr<PortOut>, ORBIS_AUDIO_OUT_NUM_PORTS> ports_to_close{};
+    {
+        std::unique_lock alloc_lock{port_allocation_mutex};
+        std::unique_lock write_lock{g_process_states_mutex};
+        const auto it = g_process_states.find(pid);
+        if (it == g_process_states.end()) {
+            return;
+        }
+        ports_to_close = std::move(it->second.ports);
+        g_process_states.erase(it);
+    }
+    for (auto& port : ports_to_close) {
+        if (port) {
+            StopAndReleasePort(*port, true);
+        }
+    }
 }
 
 void RegisterLib(HleModuleDefinition& module) {

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <mutex>
+
 #include "core/libraries/kernel/equeue.h"
 #include "gnm_error.h"
 #include "gnmdriver.h"
@@ -3067,12 +3069,14 @@ static s32 PS4_SYSV_ABI InitializeGnmDriver(u64, const void*, void*) {
         sdk_version = 0;
     }
 
-    if (EmulatorSettings.IsCopyGpuBuffers()) {
-        liverpool->ReserveCopyBufferSpace();
-    }
-
-    Platform::IrqC::Instance()->Register(Platform::InterruptId::GpuIdle, ResetSubmissionLock,
-                                         nullptr);
+    static std::once_flag gnm_host_init;
+    std::call_once(gnm_host_init, [] {
+        if (EmulatorSettings.IsCopyGpuBuffers()) {
+            liverpool->ReserveCopyBufferSpace();
+        }
+        Platform::IrqC::Instance()->Register(Platform::InterruptId::GpuIdle, ResetSubmissionLock,
+                                             nullptr);
+    });
     return ORBIS_OK;
 }
 

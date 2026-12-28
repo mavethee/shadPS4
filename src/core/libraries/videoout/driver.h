@@ -33,6 +33,7 @@ struct VideoOutPort {
     std::condition_variable vblank_cv;
     int flip_rate = 0;
     int prev_index = -1;
+    s32 owner_pid = 0;
     bool is_open = false;
     bool is_hdr = false;
 
@@ -81,6 +82,8 @@ public:
 
     int Open(const ServiceThreadParams* params);
     void Close(s32 handle);
+    void WakeProcessPorts(s32 pid);
+    void CloseProcessPorts(s32 pid);
 
     VideoOutPort* GetPort(s32 handle);
 
