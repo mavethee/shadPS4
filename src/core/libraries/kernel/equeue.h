@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2027 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -23,6 +23,7 @@ namespace Libraries::Kernel {
 class EqueueInternal;
 struct EqueueEvent;
 struct OrbisKernelStat;
+struct OrbisKernelTimespec;
 
 struct OrbisKernelBintime {
     s64 sec;
@@ -49,6 +50,9 @@ struct OrbisKernelEvent {
         VideoOut = -13,
         GraphicsCore = -14,
         HrTimer = -15,
+        RegMgr = -19,
+        GpuException = -20,
+        Cpumode = -23,
     };
 
     enum Flags : u16 {
@@ -120,8 +124,10 @@ struct EqueueEvent {
         if (data != nullptr) {
             auto event_data = std::bit_cast<OrbisVideoOutEventData>(event.data);
             auto event_hint_raw = reinterpret_cast<u64>(data);
-            auto event_hint = static_cast<OrbisVideoOutEventHint>(event_hint_raw);
-            if (event_hint.event_id == event.ident && event.ident != 0xfe) {
+            auto event_hint = std::bit_cast<OrbisVideoOutEventHint>(event_hint_raw);
+            const u64 raw_id = (event.ident >> 48) & 0xffff;
+            const u64 ev_id = raw_id != 0 ? raw_id : event.ident;
+            if (event_hint.event_id == ev_id && ev_id != 0xfe) {
                 auto time = Common::FencedRDTSC();
                 auto counter = event_data.count;
                 if (counter != 0xf) {
@@ -160,8 +166,12 @@ class EqueueInternal {
     };
 
 public:
-    explicit EqueueInternal(OrbisKernelEqueue handle, std::string_view name)
-        : m_handle(handle), m_name(name) {}
+    explicit EqueueInternal(OrbisKernelEqueue handle, std::string_view name, s32 owner_pid = 0)
+        : m_handle(handle), m_name(name), m_owner_pid(owner_pid) {}
+
+    s32 OwnerPid() const {
+        return m_owner_pid;
+    }
 
     std::string_view GetName() const {
         return m_name;
@@ -198,6 +208,7 @@ public:
 private:
     OrbisKernelEqueue m_handle;
     std::string m_name;
+    s32 m_owner_pid = 0;
     std::mutex m_mutex;
     bool m_closing = false;
     std::vector<EqueueEvent> m_events;
@@ -207,7 +218,13 @@ private:
 
 std::shared_ptr<EqueueInternal> GetEqueue(OrbisKernelEqueue eq);
 bool CloseEqueue(OrbisKernelEqueue eq);
+void WakeProcessEqueues(s32 pid);
+void CleanupProcessEqueues(s32 pid);
 s32 FstatEqueue(s32 fd, OrbisKernelStat* sb);
+s32 PS4_SYSV_ABI posix_kqueue();
+s32 PS4_SYSV_ABI posix_kevent(s32 handle, OrbisKernelEvent* changelist, u64 nchanges,
+                              OrbisKernelEvent* eventlist, u64 nevents,
+                              OrbisKernelTimespec* timeout);
 u64 PS4_SYSV_ABI sceKernelGetEventData(const OrbisKernelEvent* ev);
 
 void RegisterEventQueue(HleModuleDefinition& module);
