@@ -7,8 +7,11 @@
 #include "common/elf_info.h"
 #include "core/kernel/address_space.h"
 #include "core/kernel/dmem_map.h"
+#include "core/kernel/dynlib.h"
 #include "core/kernel/kernel.h"
+#include "core/kernel/process.h"
 #include "core/kernel/vm_map.h"
+#include "core/libraries/kernel/threads/pthread.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 namespace Core {
@@ -56,6 +59,8 @@ KernelError DmemManager::Allocate(PAddr search_start, PAddr search_end, u64 size
     entry->start = addr;
     entry->end = addr + size;
     entry->mtype = static_cast<DmemMemoryType>(mtype);
+    const auto* cur_proc = TryCurProc();
+    entry->owner_pid = cur_proc ? cur_proc->pid : 0;
     entry->is_free = false;
     entry->budget_id = 0xff;
     auto it = m_tree.Link(prev, entry);
@@ -203,6 +208,9 @@ KernelError DmemManager::MapDirectMemory(VmMap& map, VAddr* out_addr, u64 length
         if (True(flags & MemoryMapFlags::Fixed)) {
             if (vaddr == 0 || end < vaddr || end > map.MaxOffset()) {
                 return KernelError::Inval;
+            }
+            if (map.FindUsable(vaddr, length) != vaddr) {
+                return KernelError::NoMem;
             }
             if (False(flags & MemoryMapFlags::NoOverwrite)) {
                 map.Delete(vaddr, end);
@@ -382,9 +390,9 @@ KernelError DmemManager::QueryAvailable(PAddr search_start, PAddr search_end, u6
 
     std::scoped_lock lock{m_mutex};
 
-    PAddr astart = std::clamp<s64>(search_start, 0, DMEM_MAX_ADDRESS);
+    PAddr astart = std::clamp<s64>(search_start, 0, m_total_size);
     astart = Common::AlignUpPow2(astart, alignment);
-    const PAddr limit = std::clamp<s64>(search_end, 0, DMEM_MAX_ADDRESS);
+    const PAddr limit = std::clamp<s64>(search_end, 0, m_total_size);
 
     PAddr best_addr = 0;
     u64 best_size = 0;
@@ -554,6 +562,60 @@ KernelError DmemManager::SetDirectMemoryType(PAddr addr, u64 size, s32 mtype) {
     return KernelError::Ok;
 }
 
+KernelError DmemManager::Protect(PAddr start, u64 size, s32 pid, u32 prot) {
+    if ((start & 0x8000000000003fffULL) != 0 || static_cast<s64>(size) < 0 ||
+        static_cast<s64>(DMEM_MAX_ADDRESS - start) <= static_cast<s64>(size) ||
+        static_cast<s64>(start) >= static_cast<s64>(DMEM_MAX_ADDRESS) || (size & 0x3fffULL) != 0) {
+        return KernelError::Inval;
+    }
+    if (size == 0) {
+        return KernelError::Ok;
+    }
+    if (pid != 0 && !Core::FindProc(pid)) {
+        return KernelError::Srch;
+    }
+
+    const PAddr end = start + size;
+    std::scoped_lock lock{m_mutex};
+    auto [verify_it, found] = m_tree.LookupEntry(start);
+    if (!found || verify_it == m_tree.end() || verify_it->start > start ||
+        verify_it->end <= start || verify_it->is_free || !verify_it->IsAllocated()) {
+        return KernelError::Inval;
+    }
+
+    PAddr cursor = start;
+    while (verify_it != m_tree.end() && cursor < end) {
+        if (verify_it->start > cursor || verify_it->end <= cursor || verify_it->is_free ||
+            !verify_it->IsAllocated()) {
+            return KernelError::Inval;
+        }
+        cursor = verify_it->end;
+        ++verify_it;
+    }
+    if (cursor < end) {
+        return KernelError::Inval;
+    }
+
+    auto [entry, _] = m_tree.LookupEntry(start);
+    if (entry->start < start) {
+        Split(entry, start);
+        ++entry;
+    }
+    auto first = entry;
+    while (entry != m_tree.end() && entry->start < end) {
+        if (entry->end > end) {
+            Split(entry, end);
+        }
+        entry->allowed_prot = prot;
+        ++entry;
+    }
+    SimplifyDmemEntry(first);
+    if (entry != m_tree.end()) {
+        SimplifyDmemEntry(entry);
+    }
+    return KernelError::Ok;
+}
+
 bool DmemManager::IsDmemBackingValid(PAddr addr, u64 size, DmemMemoryType mtype_override,
                                      MemoryProt prot, MemoryMapFlags flags, MemoryProt* max_prot) {
     std::scoped_lock lock{m_mutex};
@@ -575,8 +637,9 @@ bool DmemManager::IsDmemBackingValid(PAddr addr, u64 size, DmemMemoryType mtype_
             return false;
         }
 
-        // TODO: accumulate max_prot from ACL permissions.
-        *max_prot &= ~MemoryProt::CpuExec;
+        *max_prot &=
+            static_cast<MemoryProt>(dentry->allowed_prot & static_cast<u32>(MemoryProt::All)) &
+            ~MemoryProt::CpuExec;
 
         cursor = dentry->end;
         ++dentry;
@@ -678,7 +741,9 @@ void DmemManager::Split(Tree::iterator entry, PAddr addr) {
     new_entry->end = entry->end;
     new_entry->mtype = entry->mtype;
     new_entry->budget_id = entry->budget_id;
+    new_entry->owner_pid = entry->owner_pid;
     new_entry->control_count = entry->control_count;
+    new_entry->allowed_prot = entry->allowed_prot;
     new_entry->is_free = entry->is_free;
     entry->end = addr;
     m_tree.Link(entry, new_entry);
@@ -694,7 +759,7 @@ void DmemManager::SimplifyDmemEntry(Tree::iterator entry) {
         return;
     }
 
-    if (prev->mtype != entry->mtype) {
+    if (prev->mtype != entry->mtype || prev->allowed_prot != entry->allowed_prot) {
         return;
     }
     if (prev->end != entry->start) {
@@ -703,7 +768,7 @@ void DmemManager::SimplifyDmemEntry(Tree::iterator entry) {
     if (prev->is_free != entry->is_free) {
         return;
     }
-    if (prev->budget_id != entry->budget_id) {
+    if (prev->budget_id != entry->budget_id || prev->owner_pid != entry->owner_pid) {
         return;
     }
     if (prev->control_count != entry->control_count) {
@@ -801,11 +866,26 @@ void DmemManager::UnlinkRmap(DmemRmap* rmap) {
         m_rmap_head = rmap->next;
         return;
     }
-    for (auto* rmap = m_rmap_head; rmap; rmap = rmap->next) {
-        if (rmap->next == rmap) {
-            rmap->next = rmap->next;
+    for (auto* cur = m_rmap_head; cur; cur = cur->next) {
+        if (cur->next == rmap) {
+            cur->next = rmap->next;
             return;
         }
+    }
+}
+
+void DmemManager::FreeByPid(s32 pid) {
+    std::vector<std::pair<PAddr, u64>> ranges;
+    {
+        std::scoped_lock lock{m_mutex};
+        for (auto it = m_tree.begin(); it != m_tree.end(); ++it) {
+            if (it->IsAllocated() && it->owner_pid == pid) {
+                ranges.emplace_back(it->start, it->Size());
+            }
+        }
+    }
+    for (const auto& [start, size] : ranges) {
+        Free(start, size, false);
     }
 }
 

@@ -87,8 +87,10 @@ struct DmemEntry : SplayTreeNode {
     PAddr start{};
     PAddr end{};
     DmemMemoryType mtype{-1};
+    s32 owner_pid{0};
     u8 budget_id{0xFF};
     u8 control_count{};
+    u32 allowed_prot{0x37};
     bool is_free{true};
 
     u64 Size() const {
@@ -173,6 +175,8 @@ public:
 
     KernelError Free(PAddr start, u64 size, bool is_checked);
 
+    void FreeByPid(s32 pid);
+
     KernelError MapDirectMemory(VmMap& map, VAddr* out_addr, u64 size, DmemMemoryType mtype,
                                 MemoryProt prot, MemoryMapFlags flags, PAddr phys_addr,
                                 u32 alignment_shift);
@@ -191,6 +195,8 @@ public:
     KernelError GetDirectMemoryType(PAddr addr, s32* mtype_out, PAddr* start_out, PAddr* end_out);
 
     KernelError SetDirectMemoryType(PAddr addr, u64 size, s32 mtype);
+
+    KernelError Protect(PAddr start, u64 size, s32 pid, u32 prot);
 
     bool IsDmemBackingValid(PAddr addr, u64 size, DmemMemoryType mtype_override, MemoryProt prot,
                             MemoryMapFlags flags, MemoryProt* max_prot);

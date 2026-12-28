@@ -12,6 +12,7 @@
 #include "core/file_sys/devices/logger.h"
 #include "core/file_sys/devices/nop_device.h"
 #include "core/file_sys/fs.h"
+#include "core/kernel/process.h"
 
 namespace Core::FileSys {
 
@@ -696,6 +697,8 @@ int HandleTable::CreateHandle() {
 
     auto* file = new File{};
     file->is_opened = false;
+    const auto* cur_proc = Core::TryCurProc();
+    const s32 owner_pid = cur_proc ? cur_proc->pid : 0;
 
     int existingFilesNum = m_files.size();
 
@@ -707,12 +710,19 @@ int HandleTable::CreateHandle() {
             } else {
                 m_fd_flags.resize(index + 1, 0);
             }
+            if (static_cast<size_t>(index) < m_fd_owners.size()) {
+                m_fd_owners[index] = owner_pid;
+            } else {
+                m_fd_owners.resize(index + 1, 0);
+                m_fd_owners[index] = owner_pid;
+            }
             return index;
         }
     }
 
     m_files.push_back(file);
     m_fd_flags.push_back(0);
+    m_fd_owners.push_back(owner_pid);
     return m_files.size() - 1;
 }
 
@@ -730,6 +740,9 @@ File* HandleTable::UnrefHandle(int d) {
         m_files[d] = nullptr;
         if (static_cast<size_t>(d) < m_fd_flags.size()) {
             m_fd_flags[d] = 0;
+        }
+        if (static_cast<size_t>(d) < m_fd_owners.size()) {
+            m_fd_owners[d] = 0;
         }
         if (--file->ref_count == 0) {
             to_delete = file;
@@ -756,6 +769,8 @@ int HandleTable::DuplicateHandleFrom(int old_fd, int min_fd, bool cloexec) {
     }
 
     const s32 flags = cloexec ? 1 : 0;
+    const auto* cur_proc = Core::TryCurProc();
+    const s32 owner_pid = cur_proc ? cur_proc->pid : 0;
 
     for (size_t index = min_fd; index < m_files.size(); ++index) {
         if (m_files[index] == nullptr) {
@@ -767,6 +782,12 @@ int HandleTable::DuplicateHandleFrom(int old_fd, int min_fd, bool cloexec) {
                 m_fd_flags.resize(index + 1, 0);
                 m_fd_flags[index] = flags;
             }
+            if (index < m_fd_owners.size()) {
+                m_fd_owners[index] = owner_pid;
+            } else {
+                m_fd_owners.resize(index + 1, 0);
+                m_fd_owners[index] = owner_pid;
+            }
             return static_cast<int>(index);
         }
     }
@@ -777,12 +798,14 @@ int HandleTable::DuplicateHandleFrom(int old_fd, int min_fd, bool cloexec) {
         }
         m_files.resize(min_fd, nullptr);
         m_fd_flags.resize(min_fd, 0);
+        m_fd_owners.resize(min_fd, 0);
     }
     if (m_files.size() >= 1024) {
         return -1;
     }
     m_files.push_back(file);
     m_fd_flags.push_back(flags);
+    m_fd_owners.push_back(owner_pid);
     file->ref_count++;
     return static_cast<int>(m_files.size() - 1);
 }
@@ -805,9 +828,13 @@ int HandleTable::DuplicateHandleTo(int old_fd, int target_fd, bool cloexec) {
             return target_fd;
         }
 
+        const auto* cur_proc = Core::TryCurProc();
+        const s32 owner_pid = cur_proc ? cur_proc->pid : 0;
+
         if (static_cast<size_t>(target_fd) >= m_files.size()) {
             m_files.resize(target_fd + 1, nullptr);
             m_fd_flags.resize(target_fd + 1, 0);
+            m_fd_owners.resize(target_fd + 1, 0);
         } else if (auto* old_file = m_files[target_fd]) {
             if (--old_file->ref_count == 0) {
                 to_delete = old_file;
@@ -815,6 +842,7 @@ int HandleTable::DuplicateHandleTo(int old_fd, int target_fd, bool cloexec) {
         }
         m_files[target_fd] = file;
         m_fd_flags[target_fd] = cloexec ? 1 : 0;
+        m_fd_owners[target_fd] = owner_pid;
         file->ref_count++;
     }
     delete to_delete;
@@ -838,6 +866,17 @@ void HandleTable::SetFdFlags(int d, s32 flags) {
         m_fd_flags.resize(d + 1, 0);
     }
     m_fd_flags[d] = flags & 1;
+}
+
+void HandleTable::SetFdOwner(int d, s32 pid) {
+    std::scoped_lock lock{m_mutex};
+    if (d < 0 || static_cast<size_t>(d) >= m_files.size() || m_files[d] == nullptr) {
+        return;
+    }
+    if (static_cast<size_t>(d) >= m_fd_owners.size()) {
+        m_fd_owners.resize(d + 1, 0);
+    }
+    m_fd_owners[d] = pid;
 }
 
 File* HandleTable::GetFile(int d) {
@@ -870,6 +909,36 @@ std::vector<int> HandleTable::GetSocketHandles() {
         const auto* file = m_files.at(index);
         if (file && file->type == Core::FileSys::FileType::Socket) {
             handles.push_back(index);
+        }
+    }
+    return handles;
+}
+
+std::vector<int> HandleTable::GetHandlesByPid(s32 pid) {
+    std::scoped_lock lock{m_mutex};
+    std::vector<int> handles;
+    if (pid == 0) {
+        return handles;
+    }
+    const size_t limit = std::min(m_files.size(), m_fd_owners.size());
+    for (size_t i = 3; i < limit; ++i) {
+        if (m_files[i] != nullptr && m_fd_owners[i] == pid) {
+            handles.push_back(static_cast<int>(i));
+        }
+    }
+    return handles;
+}
+
+std::vector<int> HandleTable::GetCloseOnExecHandlesByPid(s32 pid) {
+    std::scoped_lock lock{m_mutex};
+    std::vector<int> handles;
+    if (pid == 0) {
+        return handles;
+    }
+    const size_t limit = std::min({m_files.size(), m_fd_owners.size(), m_fd_flags.size()});
+    for (size_t i = 3; i < limit; ++i) {
+        if (m_files[i] != nullptr && m_fd_owners[i] == pid && (m_fd_flags[i] & 1) != 0) {
+            handles.push_back(static_cast<int>(i));
         }
     }
     return handles;

@@ -42,8 +42,9 @@
 #include <uuid/uuid.h>
 #endif
 #include <common/singleton.h>
-#include <core/kernel/dynlib.h>
 #include "aio.h"
+#include "core/kernel/dynlib.h"
+#include "core/kernel/process.h"
 
 namespace Libraries::Kernel {
 
@@ -269,7 +270,8 @@ s32 PS4_SYSV_ABI get_authinfo(s32 pid, AuthInfoData* p2) {
         *Kernel::__Error() = POSIX_EPERM;
         return -1;
     }
-    if (pid != 0 && pid != GLOBAL_PID) {
+    const auto proc = pid == 0 ? Core::FindProc(Core::CurProc().pid) : Core::FindProc(pid);
+    if (!proc) {
         *Kernel::__Error() = POSIX_ESRCH;
         return -1;
     }
@@ -281,7 +283,8 @@ s32 PS4_SYSV_ABI get_authinfo(s32 pid, AuthInfoData* p2) {
 
 s32 PS4_SYSV_ABI sceKernelGetAppInfo(s32 pid, OrbisKernelAppInfo* app_info) {
     LOG_WARNING(Lib_Kernel, "(STUBBED) called, pid: {}", pid);
-    if (pid != GLOBAL_PID) {
+    const auto proc = pid == 0 ? Core::FindProc(Core::CurProc().pid) : Core::FindProc(pid);
+    if (!proc) {
         return ORBIS_KERNEL_ERROR_EPERM;
     }
     if (app_info == nullptr) {
@@ -290,8 +293,11 @@ s32 PS4_SYSV_ABI sceKernelGetAppInfo(s32 pid, OrbisKernelAppInfo* app_info) {
 
     auto& game_info = Common::ElfInfo::Instance();
     *app_info = {};
-    app_info->has_param_sfo = 1;
-    strncpy(app_info->cusa_name, game_info.GameSerial().data(), 10);
+    app_info->app_id = proc->app_id;
+    app_info->has_param_sfo = proc->has_param_sfo;
+    const std::string_view serial =
+        proc->cusa_name.empty() ? game_info.GameSerial() : std::string_view{proc->cusa_name};
+    std::strncpy(app_info->cusa_name, serial.data(), std::min<size_t>(serial.size(), 9));
     return ORBIS_OK;
 }
 
@@ -314,10 +320,14 @@ s32 PS4_SYSV_ABI sceKernelTitleWorkaroundIsEnabled(OrbisKernelTitleWorkaround* t
 
 s32 PS4_SYSV_ABI sceKernelGetProcessType(s32 pid) {
     LOG_DEBUG(Lib_Kernel, "called, pid: {}", pid);
-    if (pid != GLOBAL_PID && pid != -1 && pid != 0) {
+    if (pid == -1 || pid == 0) {
+        return Core::CurProc().process_type;
+    }
+    const auto proc = Core::FindProc(pid);
+    if (!proc) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-    return ORBIS_KERNEL_PROCESS_TYPE_BIG_APP;
+    return proc->process_type;
 }
 
 s32 PS4_SYSV_ABI __sys_regmgr_call(u32 op, u32 key, void* result, void* value, u64 len) {

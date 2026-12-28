@@ -10,6 +10,7 @@
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "core/file_sys/fs.h"
+#include "core/kernel/process.h"
 #include "core/libraries/kernel/equeue.h"
 #include "core/libraries/kernel/file_system.h"
 #include "core/libraries/kernel/kernel.h"
@@ -476,7 +477,9 @@ s32 PS4_SYSV_ABI posix_kqueue() {
     // Create the queue
     {
         std::scoped_lock lock{kqueues_mutex};
-        kqueues[kqueue_handle] = std::make_shared<EqueueInternal>(kqueue_handle, name);
+        const auto* cur_proc = Core::TryCurProc();
+        kqueues[kqueue_handle] =
+            std::make_shared<EqueueInternal>(kqueue_handle, name, cur_proc ? cur_proc->pid : 0);
     }
     LOG_INFO(Kernel_Event, "kqueue created with name {}", name);
 
@@ -600,7 +603,9 @@ int PS4_SYSV_ABI sceKernelCreateEqueue(OrbisKernelEqueue* eq, const char* name) 
     // Create the equeue
     {
         std::scoped_lock lock{kqueues_mutex};
-        kqueues[kqueue_handle] = std::make_shared<EqueueInternal>(kqueue_handle, name);
+        const auto* cur_proc = Core::TryCurProc();
+        kqueues[kqueue_handle] =
+            std::make_shared<EqueueInternal>(kqueue_handle, name, cur_proc ? cur_proc->pid : 0);
     }
     *eq = kqueue_handle;
 
@@ -621,6 +626,47 @@ bool CloseEqueue(OrbisKernelEqueue eq) {
 
     equeue->Close();
     return true;
+}
+
+void WakeProcessEqueues(s32 pid) {
+    if (pid == 0) {
+        return;
+    }
+    std::vector<std::shared_ptr<EqueueInternal>> owned;
+    {
+        std::scoped_lock lock{kqueues_mutex};
+        for (const auto& [handle, eq] : kqueues) {
+            if (eq && eq->OwnerPid() == pid) {
+                owned.push_back(eq);
+            }
+        }
+    }
+    for (auto& eq : owned) {
+        eq->Close();
+    }
+}
+
+void CleanupProcessEqueues(s32 pid) {
+    if (pid == 0) {
+        return;
+    }
+    std::vector<std::pair<OrbisKernelEqueue, std::shared_ptr<EqueueInternal>>> owned;
+    {
+        std::scoped_lock lock{kqueues_mutex};
+        for (auto it = kqueues.begin(); it != kqueues.end();) {
+            if (it->second && it->second->OwnerPid() == pid) {
+                owned.emplace_back(it->first, std::move(it->second));
+                it = kqueues.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    auto* handles = Common::Singleton<Core::FileSys::HandleTable>::Instance();
+    for (auto& [handle, eq] : owned) {
+        eq->Close();
+        handles->DeleteHandle(handle);
+    }
 }
 
 s32 FstatEqueue(s32 fd, OrbisKernelStat* sb) {

@@ -206,9 +206,12 @@ public:
     int DuplicateHandleTo(int old_fd, int target_fd, bool cloexec = false);
     s32 GetFdFlags(int d);
     void SetFdFlags(int d, s32 flags);
+    void SetFdOwner(int d, s32 pid);
     File* GetFile(int d);
     File* GetSocket(int d);
     std::vector<int> GetSocketHandles();
+    std::vector<int> GetHandlesByPid(s32 pid);
+    std::vector<int> GetCloseOnExecHandlesByPid(s32 pid);
     File* GetFile(const std::filesystem::path& host_name);
     int GetFileDescriptor(File* file);
 
@@ -218,6 +221,7 @@ public:
 private:
     std::vector<File*> m_files;
     std::vector<s32> m_fd_flags;
+    std::vector<s32> m_fd_owners;
     std::mutex m_mutex;
 };
 

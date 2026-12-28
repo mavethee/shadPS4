@@ -2754,6 +2754,30 @@ s32 PS4_SYSV_ABI posix_select(s32 nfds, GuestFdSet* readfds, GuestFdSet* writefd
     return ready;
 }
 
+void WakeProcessFiles(s32 pid) {
+    auto* h = Common::Singleton<Core::FileSys::HandleTable>::Instance();
+    for (const int fd : h->GetHandlesByPid(pid)) {
+        auto* file = h->GetFile(fd);
+        if (file != nullptr && file->type == Core::FileSys::FileType::Socket) {
+            Libraries::Net::KernelAbort(fd);
+        }
+    }
+}
+
+void CloseOnExecFiles(s32 pid) {
+    auto* h = Common::Singleton<Core::FileSys::HandleTable>::Instance();
+    for (const int fd : h->GetCloseOnExecHandlesByPid(pid)) {
+        close(fd);
+    }
+}
+
+void CleanupProcessFiles(s32 pid) {
+    auto* h = Common::Singleton<Core::FileSys::HandleTable>::Instance();
+    for (const int fd : h->GetHandlesByPid(pid)) {
+        close(fd);
+    }
+}
+
 void RegisterFileSystem(HleModuleDefinition& module) {
     auto& lib = module.AddLibrary("libkernel", 1, "libkernel");
     lib.Export<&open>("6c3rCVE-fTU");

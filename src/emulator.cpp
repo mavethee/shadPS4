@@ -42,6 +42,7 @@
 #include "core/kernel/dynlib.h"
 #include "core/kernel/exec.h"
 #include "core/kernel/kernel.h"
+#include "core/kernel/process.h"
 #include "core/kernel/self.h"
 #include "core/kernel/self_patches.h"
 #include "core/libraries/ime/ime.h"
@@ -635,6 +636,12 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     memory = Core::Memory::Instance();
     controllers = Common::Singleton<Input::GameControllers>::Instance();
     auto& process = Core::CurProc();
+    process.process_name = eboot_name.filename().string();
+    process.cusa_name = id;
+    process.compiled_sdk_version = game_info.sdk_ver;
+    process.has_param_sfo = param_sfo_exists ? 1 : 0;
+    process.psf_attributes = psf_attributes;
+    process.has_psf_metadata = param_sfo_exists;
     auto& dl = process.p_dynlib;
 
     // Load renderdoc module

@@ -200,6 +200,9 @@ s32 PS4_SYSV_ABI posix_flock(s32 fd, s32 operation);
 s32 PS4_SYSV_ABI sceKernelFlock(s32 fd, s32 operation);
 void PS4_SYSV_ABI posix_sync();
 void PS4_SYSV_ABI sceKernelSync();
+void WakeProcessFiles(s32 pid);
+void CloseOnExecFiles(s32 pid);
+void CleanupProcessFiles(s32 pid);
 void RegisterFileSystem(HleModuleDefinition& module);
 
 } // namespace Libraries::Kernel

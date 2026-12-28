@@ -49,6 +49,8 @@ struct AuthInfoData {
     u64 ucred[8];
 };
 
+s32 PS4_SYSV_ABI get_authinfo(s32 pid, AuthInfoData* p2);
+
 enum OrbisKernelTitleWorkaroundBits {
     BUG107292_EXTRA_USB_AUDIO_DEVICE = 0x0,
     BUG119504_SUSPEND_BLACK_LIST = 0x1,
@@ -133,6 +135,8 @@ struct OrbisKernelAppInfo {
     s32 has_param_sfo;
     OrbisKernelTitleWorkaround title_workaround;
 };
+
+s32 PS4_SYSV_ABI sceKernelGetAppInfo(s32 pid, OrbisKernelAppInfo* app_info);
 
 void RegisterLib(HleModuleDefinition& module);
 

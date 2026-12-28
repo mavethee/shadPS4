@@ -382,6 +382,7 @@ set(KERNEL_LIB src/core/libraries/kernel/coredump/coredump.cpp
                src/core/libraries/kernel/equeue.h
                src/core/libraries/kernel/file_system.cpp
                src/core/libraries/kernel/file_system.h
+               src/core/libraries/kernel/ipc.h
                src/core/libraries/kernel/kernel.cpp
                src/core/libraries/kernel/kernel.h
                src/core/libraries/kernel/memory.cpp
@@ -1069,6 +1070,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/kernel/errno.h
          src/core/kernel/kernel.cpp
          src/core/kernel/kernel.h
+         src/core/kernel/process.cpp
+         src/core/kernel/process.h
          src/core/kernel/flexible_pool.h
          src/core/kernel/rmap_splay_tree.h
          src/core/kernel/queue.h
