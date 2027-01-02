@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2027 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
@@ -27,6 +27,7 @@
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/kernel/process.h"
+#include "core/libraries/kernel/regmgr.h"
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
@@ -39,6 +40,7 @@ namespace Libraries::SystemService {
 
 bool g_splash_status{true};
 std::atomic<bool> g_impose_overlaid{false};
+std::atomic<bool> g_out_of_vr_play_area{false};
 constexpr u64 kImposeStatusBit = 0x4000000ULL;
 std::queue<OrbisSystemServiceEvent> g_event_queue;
 std::mutex g_event_queue_mutex;
@@ -1880,19 +1882,23 @@ int PS4_SYSV_ABI sceSystemServiceEnableSuspendConfirmationDialog() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceSystemServiceGetAppFocusedAppStatus() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceSystemServiceGetAppFocusedAppStatus(void* status) {
+    if (status == nullptr) {
+        return ORBIS_LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    }
+    EnsureLncUtilInitialized();
+    const s32 ret = sceLncUtilGetAppFocusedAppStatus(status);
+    return ret == ORBIS_LNC_UTIL_ERROR_INVALID_STATE ? ORBIS_SYSTEM_SERVICE_ERROR_INTERNAL : ret;
 }
 
 int PS4_SYSV_ABI sceSystemServiceGetAppIdOfBigApp() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+    EnsureLncUtilInitialized();
+    return sceLncUtilGetAppIdOfBigApp();
 }
 
 int PS4_SYSV_ABI sceSystemServiceGetAppIdOfMiniApp() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+    EnsureLncUtilInitialized();
+    return sceLncUtilGetAppIdOfMiniApp();
 }
 
 int PS4_SYSV_ABI sceSystemServiceGetAppStatus(void* status) {
@@ -1903,9 +1909,12 @@ int PS4_SYSV_ABI sceSystemServiceGetAppStatus(void* status) {
     return sceLncUtilGetAppStatus(status);
 }
 
-int PS4_SYSV_ABI sceSystemServiceGetAppType() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceSystemServiceGetAppType(s32 app_id, s32* app_type) {
+    if (app_type == nullptr) {
+        return ORBIS_LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    }
+    EnsureLncUtilInitialized();
+    return sceLncUtilGetAppType(app_id, app_type);
 }
 
 s32 PS4_SYSV_ABI
@@ -1979,15 +1988,16 @@ s32 PS4_SYSV_ABI sceSystemServiceGetStatus(OrbisSystemServiceStatus* status) {
         return ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER;
     }
 
+    *status = {};
     std::lock_guard<std::mutex> lock(g_event_queue_mutex);
     status->event_num = static_cast<s32>(g_event_queue.size());
-    status->is_system_ui_overlaid = false;
+    status->is_system_ui_overlaid = IsImposeScreenOverlaid();
     status->is_in_background_execution = GetApplicationActivity().background;
     status->is_cpu_mode7_cpu_normal =
         Core::GetGuestCompiledSdkVersion() >= static_cast<s32>(Common::ElfInfo::FW_300) &&
         Kernel::sceKernelGetCpumode() == 5;
     status->is_game_live_streaming_on_air = false;
-    status->is_out_of_vr_play_area = false;
+    status->is_out_of_vr_play_area = g_out_of_vr_play_area.load(std::memory_order_acquire);
     return ORBIS_OK;
 }
 
@@ -2010,9 +2020,10 @@ s32 PS4_SYSV_ABI sceSystemServiceHideSplashScreen() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceSystemServiceIsAppSuspended() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceSystemServiceIsAppSuspended(s32 app_id, u8* is_suspended) {
+    EnsureLncUtilInitialized();
+    const s32 ret = sceLncUtilIsAppSuspended(app_id, is_suspended);
+    return ret == ORBIS_LNC_UTIL_ERROR_INVALID_STATE ? ORBIS_SYSTEM_SERVICE_ERROR_INTERNAL : ret;
 }
 
 int PS4_SYSV_ABI sceSystemServiceIsBgmPlaying() {
@@ -2050,9 +2061,17 @@ int PS4_SYSV_ABI sceSystemServiceKillLocalProcessForPsmKit() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceSystemServiceLaunchApp() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceSystemServiceLaunchApp(const char* title_id, const char* const* argv,
+                                           const void* param) {
+    EnsureLncUtilInitialized();
+    if (param == nullptr) {
+        return sceLncUtilLaunchApp(title_id, argv, nullptr);
+    }
+    std::array<u8, 0x18> launch_param{};
+    constexpr u32 LncParamSize = 0x18;
+    std::memcpy(launch_param.data(), &LncParamSize, sizeof(LncParamSize));
+    std::memcpy(launch_param.data() + 0x0c, static_cast<const u8*>(param) + 4, sizeof(u32));
+    return sceLncUtilLaunchApp(title_id, argv, launch_param.data());
 }
 
 int PS4_SYSV_ABI sceSystemServiceLaunchEventDetails() {
@@ -2125,16 +2144,29 @@ int PS4_SYSV_ABI sceSystemServiceNavigateToGoHome() {
 }
 
 s32 PS4_SYSV_ABI sceSystemServiceParamGetInt(OrbisSystemServiceParamId param_id, int* value) {
-    // TODO this probably should be stored in config for UI configuration
     LOG_DEBUG(Lib_SystemService, "called param_id {}", u32(param_id));
     if (value == nullptr) {
         LOG_ERROR(Lib_SystemService, "value is null");
         return ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER;
     }
+
+    auto read_nonsys_int = [](u64 id, s32 fallback) -> s32 {
+        struct {
+            u64 id;
+            u32 index;
+            s32 value;
+        } req{id, 0, fallback};
+        s32 res = -1;
+        if (Kernel::__sys_regmgr_call(0x19, 0, &res, &req, sizeof(req)) == 0 && res == ORBIS_OK) {
+            return req.value;
+        }
+        return fallback;
+    };
+
     switch (param_id) {
     case OrbisSystemServiceParamId::Lang: {
         const s32 sdk_version = Core::GetGuestCompiledSdkVersion();
-        s32 lang = EmulatorSettings.GetConsoleLanguage();
+        s32 lang = read_nonsys_int(0x12356328ecf5617bULL, EmulatorSettings.GetConsoleLanguage());
         if (lang == 0x15 && sdk_version < Common::ElfInfo::FW_200) {
             lang = 0x12;
         }
@@ -2154,10 +2186,11 @@ s32 PS4_SYSV_ABI sceSystemServiceParamGetInt(OrbisSystemServiceParamId param_id,
         break;
     }
     case OrbisSystemServiceParamId::DateFormat:
-        *value = u32(OrbisSystemParamDateFormat::FmtDDMMYYYY);
+        *value =
+            read_nonsys_int(0x596b60e8fda47e4cULL, u32(OrbisSystemParamDateFormat::FmtDDMMYYYY));
         break;
     case OrbisSystemServiceParamId::TimeFormat:
-        *value = u32(OrbisSystemParamTimeFormat::Fmt24Hour);
+        *value = read_nonsys_int(0x1bd16a3e9b03ed9aULL, u32(OrbisSystemParamTimeFormat::Fmt24Hour));
         break;
     case OrbisSystemServiceParamId::TimeZone: {
 #ifdef _WIN32
@@ -2188,20 +2221,15 @@ s32 PS4_SYSV_ABI sceSystemServiceParamGetInt(OrbisSystemServiceParamId param_id,
         *value = u32(OrbisSystemParamGameParentalLevel::Off);
         break;
     case OrbisSystemServiceParamId::EnterButtonAssign:
-        *value = u32(EmulatorSettings.IsCircleEnter() ? OrbisSystemParamEnterButtonAssign::Circle
-                                                      : OrbisSystemParamEnterButtonAssign::Cross);
+        *value = read_nonsys_int(0x22666251fe7becffULL,
+                                 u32(EmulatorSettings.IsCircleEnter()
+                                         ? OrbisSystemParamEnterButtonAssign::Circle
+                                         : OrbisSystemParamEnterButtonAssign::Cross));
         break;
     case OrbisSystemServiceParamId::ClosedCaptionDisplay:
-    case OrbisSystemServiceParamId::ClosedCaptionEnabled:
-    case OrbisSystemServiceParamId::ClosedCaptionTextSize:
     case OrbisSystemServiceParamId::ClosedCaptionFont:
-    case OrbisSystemServiceParamId::ClosedCaptionTextColor:
     case OrbisSystemServiceParamId::ClosedCaptionTextOpacity:
-    case OrbisSystemServiceParamId::ClosedCaptionEdgeType:
-    case OrbisSystemServiceParamId::ClosedCaptionEdgeColor:
-    case OrbisSystemServiceParamId::ClosedCaptionBackgroundColor:
     case OrbisSystemServiceParamId::ClosedCaptionBackgroundOpacity:
-    case OrbisSystemServiceParamId::ClosedCaptionWindowColor:
     case OrbisSystemServiceParamId::ClosedCaptionWindowOpacity:
     case OrbisSystemServiceParamId::AccessibilityHighContrast:
     case OrbisSystemServiceParamId::AccessibilityInvertColors:
@@ -2211,16 +2239,69 @@ s32 PS4_SYSV_ABI sceSystemServiceParamGetInt(OrbisSystemServiceParamId param_id,
     case OrbisSystemServiceParamId::CustomButtonAssignments:
         *value = 0;
         break;
+    case OrbisSystemServiceParamId::ClosedCaptionEnabled:
+        *value = 1;
+        break;
+    case OrbisSystemServiceParamId::ClosedCaptionTextSize:
+        *value = 2;
+        break;
+    case OrbisSystemServiceParamId::ClosedCaptionTextColor:
+    case OrbisSystemServiceParamId::ClosedCaptionEdgeColor:
+    case OrbisSystemServiceParamId::ClosedCaptionBackgroundColor:
+        *value = 100;
+        break;
+    case OrbisSystemServiceParamId::ClosedCaptionEdgeType:
+    case OrbisSystemServiceParamId::ClosedCaptionWindowColor:
+        *value = 0x20202;
+        break;
     default:
-        LOG_ERROR(Lib_SystemService, "param_id {} unsupported!", u32(param_id));
-        *value = 0;
+        switch (static_cast<u32>(param_id)) {
+        case 205:
+        case 206:
+        case 207:
+        case 208:
+            *value = 0;
+            break;
+        case 209:
+            *value = 1;
+            break;
+        case 210:
+            *value = 0x47;
+            break;
+        default:
+            LOG_ERROR(Lib_SystemService, "param_id {} unsupported!", u32(param_id));
+            return ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER;
+        }
+        break;
     }
 
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceSystemServiceParamGetString() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
+s32 PS4_SYSV_ABI sceSystemServiceParamGetString(OrbisSystemServiceParamId param_id, char* buf,
+                                                u64 buf_size) {
+    if (buf == nullptr || param_id != OrbisSystemServiceParamId::SystemName || buf_size <= 0x40) {
+        return ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER;
+    }
+    struct {
+        u64 id;
+        u32 index;
+        u32 pad;
+        u64 size;
+        char data[0x41];
+    } req{0x5716f097523985aULL, 0, 0, 0x41, {}};
+    static_assert(sizeof(req) >= 0x18 + 0x41);
+    s32 res = -1;
+    buf[0] = '\0';
+    if (Kernel::__sys_regmgr_call(0x1b, 0, &res, &req, sizeof(req)) == 0 && res == ORBIS_OK &&
+        req.data[0] != '\0') {
+        const size_t copy_len = std::min<size_t>(strnlen(req.data, 0x40), 0x40);
+        std::memcpy(buf, req.data, copy_len);
+        buf[copy_len] = '\0';
+    } else if (Kernel::__sys_regmgr_call(4, 0x02050000U, &res, buf, 0x41) != 0 || res != ORBIS_OK) {
+        buf[0] = '\0';
+    }
+    buf[0x40] = '\0';
     return ORBIS_OK;
 }
 
@@ -2298,8 +2379,8 @@ int PS4_SYSV_ABI sceSystemServiceSetGpuLoadEmulationMode() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayAreaFlag() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
+int PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayAreaFlag(s32 flag) {
+    g_out_of_vr_play_area.store(flag != 0, std::memory_order_release);
     return ORBIS_OK;
 }
 
@@ -2323,9 +2404,9 @@ int PS4_SYSV_ABI sceSystemServiceShowEyeToEyeDistanceSetting() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceSystemServiceSuspendBackgroundApp() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
-    return ORBIS_OK;
+int PS4_SYSV_ABI sceSystemServiceSuspendBackgroundApp(s32 arg0, s32 arg1) {
+    EnsureLncUtilInitialized();
+    return sceLncUtilSuspendBackgroundApp(arg0, arg1);
 }
 
 int PS4_SYSV_ABI sceSystemServiceSuspendLocalProcess() {

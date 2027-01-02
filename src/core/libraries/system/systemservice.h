@@ -1,9 +1,10 @@
-// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2027 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 // reference
 // https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/_types/sys_service.h
 #pragma once
 
+#include <array>
 #include <mutex>
 #include <queue>
 #include "common/types.h"
@@ -128,8 +129,9 @@ struct OrbisSystemServiceStatus {
     bool is_cpu_mode7_cpu_normal;
     bool is_game_live_streaming_on_air;
     bool is_out_of_vr_play_area;
-    u8 reserved[];
+    std::array<u8, 127> reserved;
 };
+static_assert(sizeof(OrbisSystemServiceStatus) == 0x88);
 
 struct OrbisSystemServiceDisplaySafeAreaInfo {
     float ratio;
@@ -528,11 +530,11 @@ int PS4_SYSV_ABI sceSystemServiceDisablePersonalEyeToEyeDistanceSetting();
 int PS4_SYSV_ABI sceSystemServiceDisableSuspendConfirmationDialog();
 int PS4_SYSV_ABI sceSystemServiceEnablePersonalEyeToEyeDistanceSetting();
 int PS4_SYSV_ABI sceSystemServiceEnableSuspendConfirmationDialog();
-int PS4_SYSV_ABI sceSystemServiceGetAppFocusedAppStatus();
+int PS4_SYSV_ABI sceSystemServiceGetAppFocusedAppStatus(void* status);
 int PS4_SYSV_ABI sceSystemServiceGetAppIdOfBigApp();
 int PS4_SYSV_ABI sceSystemServiceGetAppIdOfMiniApp();
 int PS4_SYSV_ABI sceSystemServiceGetAppStatus(void* status);
-int PS4_SYSV_ABI sceSystemServiceGetAppType();
+int PS4_SYSV_ABI sceSystemServiceGetAppType(s32 app_id, s32* app_type);
 s32 PS4_SYSV_ABI
 sceSystemServiceGetDisplaySafeAreaInfo(OrbisSystemServiceDisplaySafeAreaInfo* info);
 int PS4_SYSV_ABI sceSystemServiceGetEventForDaemon();
@@ -548,7 +550,7 @@ s32 PS4_SYSV_ABI sceSystemServiceGetStatus(OrbisSystemServiceStatus* status);
 int PS4_SYSV_ABI sceSystemServiceGetTitleWorkaroundInfo();
 int PS4_SYSV_ABI sceSystemServiceGetVersionNumberOfCameraCalibrationData();
 s32 PS4_SYSV_ABI sceSystemServiceHideSplashScreen();
-int PS4_SYSV_ABI sceSystemServiceIsAppSuspended();
+int PS4_SYSV_ABI sceSystemServiceIsAppSuspended(s32 app_id, u8* is_suspended);
 int PS4_SYSV_ABI sceSystemServiceIsBgmPlaying();
 int PS4_SYSV_ABI sceSystemServiceIsEyeToEyeDistanceAdjusted();
 int PS4_SYSV_ABI sceSystemServiceIsScreenSaverOn();
@@ -556,7 +558,8 @@ int PS4_SYSV_ABI sceSystemServiceIsShellUiFgAndGameBgCpuMode();
 int PS4_SYSV_ABI sceSystemServiceKillApp(s32 app_id);
 int PS4_SYSV_ABI sceSystemServiceKillLocalProcess(s32 app_id, s32 local_pid);
 int PS4_SYSV_ABI sceSystemServiceKillLocalProcessForPsmKit();
-int PS4_SYSV_ABI sceSystemServiceLaunchApp();
+int PS4_SYSV_ABI sceSystemServiceLaunchApp(const char* title_id, const char* const* argv,
+                                           const void* param);
 int PS4_SYSV_ABI sceSystemServiceLaunchEventDetails();
 int PS4_SYSV_ABI sceSystemServiceLaunchTournamentList();
 int PS4_SYSV_ABI sceSystemServiceLaunchTournamentsTeamProfile();
@@ -567,7 +570,8 @@ int PS4_SYSV_ABI sceSystemServiceNavigateToGoBack();
 int PS4_SYSV_ABI sceSystemServiceNavigateToGoBackWithValue();
 int PS4_SYSV_ABI sceSystemServiceNavigateToGoHome();
 s32 PS4_SYSV_ABI sceSystemServiceParamGetInt(OrbisSystemServiceParamId param_id, int* value);
-int PS4_SYSV_ABI sceSystemServiceParamGetString();
+s32 PS4_SYSV_ABI sceSystemServiceParamGetString(OrbisSystemServiceParamId param_id, char* buf,
+                                                u64 buf_size);
 int PS4_SYSV_ABI sceSystemServicePowerTick();
 int PS4_SYSV_ABI sceSystemServiceRaiseExceptionLocalProcess();
 s32 PS4_SYSV_ABI sceSystemServiceReceiveEvent(OrbisSystemServiceEvent* event);
@@ -580,12 +584,12 @@ int PS4_SYSV_ABI sceSystemServiceRequestToChangeRenderingMode();
 int PS4_SYSV_ABI sceSystemServiceResumeLocalProcess();
 int PS4_SYSV_ABI sceSystemServiceSetControllerFocusPermission();
 int PS4_SYSV_ABI sceSystemServiceSetGpuLoadEmulationMode();
-int PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayAreaFlag();
+int PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayAreaFlag(s32 flag);
 int PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayZoneWarning();
 int PS4_SYSV_ABI sceSystemServiceShowControllerSettings();
 int PS4_SYSV_ABI sceSystemServiceShowDisplaySafeAreaSettings();
 int PS4_SYSV_ABI sceSystemServiceShowEyeToEyeDistanceSetting();
-int PS4_SYSV_ABI sceSystemServiceSuspendBackgroundApp();
+int PS4_SYSV_ABI sceSystemServiceSuspendBackgroundApp(s32 arg0, s32 arg1);
 int PS4_SYSV_ABI sceSystemServiceSuspendLocalProcess();
 int PS4_SYSV_ABI sceSystemServiceTickVideoPlayback();
 int PS4_SYSV_ABI sceSystemServiceTurnOffScreenSaver();

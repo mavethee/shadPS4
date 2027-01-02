@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2027 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -8,6 +8,7 @@
 // SystemService library
 constexpr int ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER = 0x80A10003;
 constexpr int ORBIS_SYSTEM_SERVICE_ERROR_NO_EVENT = 0x80A10004;
+constexpr int ORBIS_SYSTEM_SERVICE_ERROR_INTERNAL = 0x80A10009;
 
 // AppMessaging library
 constexpr int ORBIS_APP_MESSAGING_ERROR_NOT_INITIALIZED = 0x80C50002;
