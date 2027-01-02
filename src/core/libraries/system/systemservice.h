@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2027 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 // reference
 // https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/_types/sys_service.h
@@ -128,8 +128,9 @@ struct OrbisSystemServiceStatus {
     bool is_cpu_mode7_cpu_normal;
     bool is_game_live_streaming_on_air;
     bool is_out_of_vr_play_area;
-    u8 reserved[];
+    u8 reserved[127];
 };
+static_assert(sizeof(OrbisSystemServiceStatus) == 0x88);
 
 struct OrbisSystemServiceDisplaySafeAreaInfo {
     float ratio;
@@ -560,7 +561,7 @@ int PS4_SYSV_ABI sceSystemServiceRequestToChangeRenderingMode();
 int PS4_SYSV_ABI sceSystemServiceResumeLocalProcess();
 int PS4_SYSV_ABI sceSystemServiceSetControllerFocusPermission();
 int PS4_SYSV_ABI sceSystemServiceSetGpuLoadEmulationMode();
-int PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayAreaFlag();
+s32 PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayAreaFlag(bool flag);
 int PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayZoneWarning();
 int PS4_SYSV_ABI sceSystemServiceShowControllerSettings();
 int PS4_SYSV_ABI sceSystemServiceShowDisplaySafeAreaSettings();

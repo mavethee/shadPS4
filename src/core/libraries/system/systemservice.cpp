@@ -1,8 +1,9 @@
-// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2027 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 #include "common/elf_info.h"
 #include "common/singleton.h"
@@ -18,6 +19,7 @@
 namespace Libraries::SystemService {
 
 bool g_splash_status{true};
+std::atomic<bool> g_out_of_vr_play_area{false};
 std::queue<OrbisSystemServiceEvent> g_event_queue;
 std::mutex g_event_queue_mutex;
 s32 g_sdk_version{};
@@ -1957,6 +1959,7 @@ s32 PS4_SYSV_ABI sceSystemServiceGetStatus(OrbisSystemServiceStatus* status) {
         return ORBIS_SYSTEM_SERVICE_ERROR_PARAMETER;
     }
 
+    std::memset(status, 0, sizeof(OrbisSystemServiceStatus));
     std::lock_guard<std::mutex> lock(g_event_queue_mutex);
     status->event_num = static_cast<s32>(g_event_queue.size());
     status->is_system_ui_overlaid = false;
@@ -1965,7 +1968,7 @@ s32 PS4_SYSV_ABI sceSystemServiceGetStatus(OrbisSystemServiceStatus* status) {
         Core::GetGuestCompiledSdkVersion() >= static_cast<s32>(Common::ElfInfo::FW_300) &&
         Kernel::sceKernelGetCpumode() == 5;
     status->is_game_live_streaming_on_air = false;
-    status->is_out_of_vr_play_area = false;
+    status->is_out_of_vr_play_area = g_out_of_vr_play_area.load(std::memory_order_relaxed);
     return ORBIS_OK;
 }
 
@@ -2271,8 +2274,9 @@ int PS4_SYSV_ABI sceSystemServiceSetGpuLoadEmulationMode() {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayAreaFlag() {
-    LOG_ERROR(Lib_SystemService, "(STUBBED) called");
+s32 PS4_SYSV_ABI sceSystemServiceSetOutOfVrPlayAreaFlag(bool flag) {
+    LOG_TRACE(Lib_SystemService, "flag={}", flag);
+    g_out_of_vr_play_area.store(flag, std::memory_order_relaxed);
     return ORBIS_OK;
 }
 
