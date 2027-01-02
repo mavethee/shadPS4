@@ -2277,7 +2277,7 @@ static void PS4_SYSV_ABI DispatchGuestSyscallImpl(void* raw_regs) {
         }
         if (g_curthread != nullptr) {
             Libraries::Kernel::GetThreadUserContext(*g_curthread,
-                                                    Libraries::Kernel::g_curhostthread, ucp);
+                                                    Libraries::Kernel::g_curhostthread, ucp, false);
         } else {
             std::memset(ucp, 0, sizeof(*ucp));
         }
@@ -2308,8 +2308,8 @@ static void PS4_SYSV_ABI DispatchGuestSyscallImpl(void* raw_regs) {
             break;
         }
         if (g_curthread != nullptr) {
-            Libraries::Kernel::GetThreadUserContext(*g_curthread,
-                                                    Libraries::Kernel::g_curhostthread, oucp);
+            Libraries::Kernel::GetThreadUserContext(
+                *g_curthread, Libraries::Kernel::g_curhostthread, oucp, false);
             oucp->uc_mcontext.mc_rax = 0;
             posix_sigprocmask(POSIX_SIG_BLOCK, nullptr, &oucp->uc_sigmask);
             posix_sigprocmask(POSIX_SIG_SETMASK, &ucp->uc_sigmask, nullptr);
@@ -4179,23 +4179,8 @@ static void PS4_SYSV_ABI DispatchGuestSyscallImpl(void* raw_regs) {
         return;
     }
     case 635: { // sys_thr_set_ucontext
-        const auto* const ctx = reinterpret_cast<const Libraries::Kernel::Ucontext*>(arg2);
-        if (ctx == nullptr) {
-            bsd_err = POSIX_EINVAL;
-            break;
-        }
-        if (const s32 sys_err = WithGuestThreadByTid(
-                static_cast<s64>(arg1),
-                [ctx](Libraries::Kernel::Pthread& thread,
-                      Libraries::Kernel::HostThreadContext* host_ctx) {
-                    return Libraries::Kernel::SetThreadUserContext(thread, host_ctx, ctx);
-                });
-            sys_err != 0) {
-            bsd_err = sys_err;
-            break;
-        }
-        regs->rax = 0;
-        return;
+        bsd_err = POSIX_ENOSYS;
+        break;
     }
     case 636: { // sys_set_timezone_info
         const s32 ret = sceKernelSetTimezoneInfo(reinterpret_cast<const TimezoneTransition*>(arg1),

@@ -768,7 +768,8 @@ PthreadAttr DefaultPthreadAttr();
 bool IsCurrentProcessTerminating() noexcept;
 int SuspendThreadUserContext(Pthread& thread, HostThreadContext* host_ctx);
 int ResumeThreadUserContext(Pthread& thread, HostThreadContext* host_ctx);
-int GetThreadUserContext(Pthread& thread, const HostThreadContext* host_ctx, Ucontext* ctx);
+int GetThreadUserContext(Pthread& thread, HostThreadContext* host_ctx, Ucontext* ctx,
+                         bool require_suspended = true);
 int SetThreadUserContext(Pthread& thread, const HostThreadContext* host_ctx, const Ucontext* ctx);
 bool ApplyActiveSigreturn(const Ucontext* ucp);
 void PthreadTestCancel();

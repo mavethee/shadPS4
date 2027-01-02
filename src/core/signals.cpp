@@ -396,15 +396,17 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
                 break;
             }
             host_ctx->suspended_context = context.uc_mcontext;
-            host_ctx->is_suspended_in_signal.store(true, std::memory_order_release);
             sigset_t sigset;
             sigemptyset(&sigset);
             sigaddset(&sigset, SIGSLEEP);
-            while (host_ctx->suspend_requested.load(std::memory_order_acquire)) {
-                struct timespec ts{.tv_sec = 0, .tv_nsec = 1'000'000};
-                sigtimedwait(&sigset, nullptr, &ts);
-            }
-            host_ctx->is_suspended_in_signal.store(false, std::memory_order_release);
+            do {
+                host_ctx->is_suspended_in_signal.store(true, std::memory_order_seq_cst);
+                while (host_ctx->suspend_requested.load(std::memory_order_seq_cst)) {
+                    struct timespec ts{.tv_sec = 0, .tv_nsec = 1'000'000};
+                    sigtimedwait(&sigset, nullptr, &ts);
+                }
+                host_ctx->is_suspended_in_signal.store(false, std::memory_order_seq_cst);
+            } while (host_ctx->suspend_requested.load(std::memory_order_seq_cst));
             break;
         }
 #endif
